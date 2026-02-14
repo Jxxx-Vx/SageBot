@@ -1,0 +1,31 @@
+import os
+from pathlib import Path
+from dotenv import load_dotenv
+
+ROOT_DIR = Path(r"C:\Users\John\Desktop\remote")
+load_dotenv(ROOT_DIR / ".env")
+
+
+class Config:
+    # Discord
+    DISCORD_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "")
+    DISCORD_CHANNEL_ID = int(os.getenv("DISCORD_CHANNEL_ID", "0"))
+
+    # HTTP Server
+    HTTP_HOST = "127.0.0.1"  # localhost only
+    HTTP_PORT = 8765
+
+    # Timeouts
+    DEFAULT_APPROVAL_TIMEOUT = 300  # 5 minutes
+    NOTIFICATION_TIMEOUT = 5
+
+    # Logging
+    LOG_DIR = ROOT_DIR / "logs"
+
+    # Sensitive data patterns to redact before sending to Discord
+    SENSITIVE_PATTERNS = [
+        r'(?i)password[\s"\':=]+\S+',
+        r'(?i)token[\s"\':=]+\S+',
+        r'(?i)api[_-]?key[\s"\':=]+\S+',
+        r'(?i)secret[\s"\':=]+\S+',
+    ]
