@@ -18,6 +18,7 @@ Slash commands:
   /usage          - Show Claude token usage from local stats (zero API cost)
   /send           - Send a command to Claude remotely
   /get-sessions   - List all sessions with summaries
+  /summarize-session - Generate a local summary of one session (no Claude tokens)
   /clear-sessions - Remove empty/trivial sessions (no real conversation)
   /restart        - Restart the Discord bot
 """
@@ -26,8 +27,8 @@ import asyncio
 import json
 import logging
 import os
-import subprocess
-import sys
+import re
+import shutil
 import time
 import uuid
 from collections import deque
@@ -187,7 +188,7 @@ class QuestionView(discord.ui.View):
         self.request_id = request_id
         self.bridge = bridge
         self.questions = questions
-        self.answers: dict[int, str] = {}
+        self.answers: dict[int, dict] = {}
         self.message: discord.Message | None = None  # Set after sending
 
         # Build buttons for all options across all questions
@@ -204,7 +205,8 @@ class QuestionView(discord.ui.View):
                     custom_id=f"q{q_idx}_opt{opt_idx}",
                     row=min(q_idx, 3),  # Discord max 5 rows (0-4)
                 )
-                button.callback = self._make_callback(q_idx, opt_idx, label)
+                option_id = option.get("id", f"opt_{opt_idx}")
+                button.callback = self._make_callback(q_idx, opt_idx, label, option_id)
                 self.add_item(button)
 
         # Bot-level control buttons (always present, last row)
@@ -226,9 +228,14 @@ class QuestionView(discord.ui.View):
         stop_btn.callback = self._stop_callback
         self.add_item(stop_btn)
 
-    def _make_callback(self, q_idx: int, opt_idx: int, label: str):
+    def _make_callback(self, q_idx: int, opt_idx: int, label: str, option_id: str):
         async def callback(interaction: discord.Interaction):
-            self.answers[q_idx] = label
+            self.answers[q_idx] = {
+                "question_index": q_idx,
+                "option_index": opt_idx,
+                "option_id": option_id,
+                "label": label,
+            }
             # If all questions answered, resolve
             if len(self.answers) >= len(self.questions):
                 await self._resolve(interaction)
@@ -246,9 +253,12 @@ class QuestionView(discord.ui.View):
         if req is None or req.future.done():
             await interaction.response.edit_message(content="Already resolved.", view=None)
             return
-        # Answer all questions with "try again"
+        # Answer all questions with compact control decision
         for q_idx in range(len(self.questions)):
-            self.answers[q_idx] = "Try again — the user wants you to reconsider and present different or better options"
+            self.answers[q_idx] = {
+                "question_index": q_idx,
+                "control": "retry",
+            }
         await self._resolve(interaction)
 
     async def _stop_callback(self, interaction: discord.Interaction):
@@ -258,7 +268,10 @@ class QuestionView(discord.ui.View):
             await interaction.response.edit_message(content="Already resolved.", view=None)
             return
         for q_idx in range(len(self.questions)):
-            self.answers[q_idx] = "Stop — the user wants you to stop this task entirely and not proceed further"
+            self.answers[q_idx] = {
+                "question_index": q_idx,
+                "control": "stop",
+            }
         await self._resolve(interaction)
 
     async def _resolve(self, interaction: discord.Interaction):
@@ -269,15 +282,30 @@ class QuestionView(discord.ui.View):
             )
             return
 
-        # Build answer summary
-        answer_parts = []
-        for q_idx, question in enumerate(self.questions):
-            q_text = question.get("question", f"Question {q_idx + 1}")
-            a_text = self.answers.get(q_idx, "(not answered)")
-            answer_parts.append(f"Q: {q_text}\nA: {a_text}")
+        compact_answers: list[dict] = []
+        display_lines: list[str] = []
+        for q_idx in range(len(self.questions)):
+            answer = self.answers.get(q_idx, {})
+            compact = {
+                "question_index": q_idx,
+                "question_id": f"q{q_idx}",
+            }
+            control = answer.get("control")
+            if control:
+                compact["answer_type"] = "control"
+                compact["control"] = control
+                display_lines.append(f"Q{q_idx + 1}: {control}")
+            else:
+                compact["answer_type"] = "option"
+                compact["option_index"] = answer.get("option_index")
+                compact["option_id"] = answer.get("option_id")
+                compact["label"] = answer.get("label")
+                display_lines.append(
+                    f"Q{q_idx + 1}: {answer.get('label', '(not answered)')}"
+                )
+            compact_answers.append(compact)
 
-        answer_summary = "\n\n".join(answer_parts)
-        req.future.set_result(("answered", answer_summary))
+        req.future.set_result(("answered", compact_answers))
 
         self.bridge.history.append(HistoryEntry(
             timestamp=time.time(),
@@ -289,7 +317,7 @@ class QuestionView(discord.ui.View):
         ))
 
         await interaction.response.edit_message(
-            content=f"\U0001f4ac **ANSWERED** by {interaction.user.display_name}\n{answer_summary}",
+            content=f"\U0001f4ac **ANSWERED** by {interaction.user.display_name}\n" + "\n".join(display_lines),
             embed=None,
             view=None,
         )
@@ -298,7 +326,7 @@ class QuestionView(discord.ui.View):
     async def on_timeout(self):
         req = self.bridge.pending.get(self.request_id)
         if req and not req.future.done():
-            req.future.set_result(("timeout", ""))
+            req.future.set_result(("timeout", []))
             logger.info("Question %s timed out", self.request_id)
 
         # Remove buttons and show timeout indicator
@@ -341,46 +369,63 @@ class ReplyModal(discord.ui.Modal, title="Reply to Claude"):
         if self.session_id:
             self.bridge.last_send_session = self.session_id
 
-        # Build command
-        model_flag = f" --model {self.bridge.claude_model}" if self.bridge.claude_model else ""
+        claude_exec = self.bridge._get_claude_executable()
+        if not claude_exec:
+            await interaction.response.send_message(
+                "Claude CLI not found. Add it to PATH or set `CLAUDE_BIN` in your environment."
+            )
+            return
+
+        # Build safe argument list (no shell interpolation).
+        claude_args = [claude_exec]
+        if self.bridge.claude_model:
+            claude_args.extend(["--model", self.bridge.claude_model])
         if self.session_id:
-            claude_cmd = f'claude{model_flag} --resume {self.session_id} "{msg}"'
+            claude_args.extend(["--resume", self.session_id])
             session_info = f"Resuming: `{self.session_id[:12]}`"
         else:
-            claude_cmd = f'claude{model_flag} "{msg}"'
             session_info = "New session"
+        claude_args.append(msg)
 
-        run_file = Path("C:/Users/John/Desktop/Remote/run_claude.bat")
-        run_file.write_text(f"@echo off\n{claude_cmd}\n", encoding="utf-8")
-
+        display_msg = self.bridge._redact_sensitive_text(msg)
         await interaction.response.send_message(
-            f"\U0001f4e4 Sending reply to Claude...\n{session_info}\n```\n{msg}\n```"
+            f"\U0001f4e4 Sending reply to Claude...\n{session_info}\n```\n{display_msg}\n```"
         )
 
         bridge = self.bridge
         cwd = self.session_cwd
 
-        # Run Claude in background
-        bridge._send_asked_questions.clear()
-
         async def run_and_report():
             try:
                 CREATE_NO_WINDOW = 0x08000000
                 process = await asyncio.create_subprocess_exec(
-                    "cmd", "/c", str(run_file),
+                    *claude_args,
                     cwd=cwd,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     creationflags=CREATE_NO_WINDOW,
                 )
-                stdout, stderr = await process.communicate()
+                bridge._active_process = process
+                timed_out = False
+                try:
+                    stdout, stderr = await asyncio.wait_for(
+                        process.communicate(),
+                        timeout=bridge.claude_process_timeout,
+                    )
+                except asyncio.TimeoutError:
+                    timed_out = True
+                    process.kill()
+                    stdout, stderr = await process.communicate()
                 output = stdout.decode("utf-8", errors="replace").strip()
                 error_output = stderr.decode("utf-8", errors="replace").strip()
 
-                if output and bridge._send_asked_questions:
-                    for q_text in bridge._send_asked_questions:
-                        output = output.replace(q_text, "").strip()
-                    bridge._send_asked_questions.clear()
+                if timed_out:
+                    timeout_note = f"Claude process timed out after {bridge.claude_process_timeout}s."
+                    error_output = f"{timeout_note}\n{error_output}".strip()
+
+                output = bridge._strip_asked_questions_from_output(output, self.session_id)
+                output = bridge._redact_sensitive_text(output)
+                error_output = bridge._redact_sensitive_text(error_output)
 
                 if not bridge.channel:
                     return
@@ -395,7 +440,11 @@ class ReplyModal(discord.ui.Modal, title="Reply to Claude"):
                             timestamp=datetime.now(timezone.utc),
                         )
                         if i == 0:
-                            resp_embed.add_field(name="In reply to", value=f"```\n{msg[:100]}\n```", inline=False)
+                            resp_embed.add_field(
+                                name="In reply to",
+                                value=f"```\n{display_msg[:100]}\n```",
+                                inline=False,
+                            )
                         resp_embed.set_footer(text="Sage Bot \u2022 Claude Response")
                         # Attach reply button to last chunk
                         view = ReplyView(bridge, self.session_id, cwd) if i == len(chunks) - 1 else None
@@ -419,9 +468,16 @@ class ReplyModal(discord.ui.Modal, title="Reply to Claude"):
                         description=f"```\n{str(e)[:1900]}\n```",
                         color=discord.Color.red(),
                     ))
+            finally:
+                bridge._active_process = None
 
         asyncio.create_task(run_and_report())
-        logger.info("Reply sent by %s (session=%s): %s", interaction.user, self.session_id or "new", msg)
+        logger.info(
+            "Reply sent by %s (session=%s): %s",
+            interaction.user,
+            self.session_id or "new",
+            display_msg[:200],
+        )
 
 
 class ReplyView(discord.ui.View):
@@ -437,6 +493,23 @@ class ReplyView(discord.ui.View):
     async def reply_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         modal = ReplyModal(self.bridge, self.session_id, self.session_cwd)
         await interaction.response.send_modal(modal)
+
+    @discord.ui.button(label="Stop", style=discord.ButtonStyle.danger, emoji="\U0001f6d1")
+    async def stop_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        proc = self.bridge._active_process
+        if proc and proc.returncode is None:
+            proc.kill()
+            self.bridge._active_process = None
+            await interaction.response.send_message(
+                embed=discord.Embed(
+                    title="\U0001f6d1 Claude Process Stopped",
+                    description="The running Claude process has been terminated.",
+                    color=discord.Color.red(),
+                    timestamp=datetime.now(timezone.utc),
+                )
+            )
+        else:
+            await interaction.response.send_message("No active Claude process to stop.", ephemeral=True)
 
 
 # ---------------------------------------------------------------------------
@@ -464,8 +537,11 @@ class SageBridge:
         self.approval_stats = {"approved": 0, "denied": 0, "timeout": 0}
         self.last_send_session: str | None = None  # Last session used via /send
         self.last_approved_session: str | None = None  # Last session that got an approval
-        self._send_asked_questions: list[str] = []  # Questions already shown via hooks during /send
+        self._asked_questions_by_session: dict[str, set[str]] = {}
         self.claude_model: str | None = None  # Selected Claude model (None = default)
+        self.claude_process_timeout = max(30, int(os.getenv("CLAUDE_PROCESS_TIMEOUT", "900")))
+        self._claude_executable: str | None = None
+        self._active_process: asyncio.subprocess.Process | None = None  # Running Claude subprocess
 
         # Register events and commands
         self.bot.event(self.on_ready)
@@ -504,6 +580,7 @@ class SageBridge:
                 value=(
                     "`/send` - Send command to Claude remotely\n"
                     "`/get-sessions` - List all sessions with summaries\n"
+                    "`/summarize-session` - Local summary (0 Claude tokens)\n"
                     "`/clear-sessions` - Remove empty/trivial sessions\n"
                     "`/restart` - Restart the bot"
                 ),
@@ -1105,29 +1182,35 @@ class SageBridge:
                 if session_id:
                     self.last_send_session = session_id
 
-                # Build Claude command (wrap message in quotes automatically)
-                model_flag = f" --model {self.claude_model}" if self.claude_model else ""
+                claude_exec = self._get_claude_executable()
+                if not claude_exec:
+                    await interaction.response.send_message(
+                        "Claude CLI not found. Add it to PATH or set `CLAUDE_BIN` in your environment."
+                    )
+                    return
+
+                # Build safe argument list (no shell interpolation).
+                claude_args = [claude_exec]
+                if self.claude_model:
+                    claude_args.extend(["--model", self.claude_model])
                 if session_id:
-                    claude_cmd = f'claude{model_flag} --resume {session_id} "{message}"'
+                    claude_args.extend(["--resume", session_id])
                     session_info = f"Resuming: `{session_id[:12]}`"
                 else:
-                    claude_cmd = f'claude{model_flag} "{message}"'
                     session_info = "New session"
-
-                # Write to temp batch file to avoid space/quote issues
-                run_file = Path("C:/Users/John/Desktop/Remote/run_claude.bat")
-                run_file.write_text(f"@echo off\n{claude_cmd}\n", encoding="utf-8")
+                claude_args.append(message)
+                display_message = self._redact_sensitive_text(message)
 
                 # Acknowledge immediately
                 await interaction.response.send_message(
-                    f"\U0001f4e4 Sending command to Claude...\n{session_info}\n```\n{message}\n```"
+                    f"\U0001f4e4 Sending command to Claude...\n{session_info}\n```\n{display_message}\n```"
                 )
 
                 # Send confirmation to channel
                 if self.channel:
                     embed = discord.Embed(
                         title="\U0001f680 Command Sent to Claude",
-                        description=f"```\n{message}\n```",
+                        description=f"```\n{display_message}\n```",
                         color=discord.Color.green(),
                         timestamp=datetime.now(timezone.utc),
                     )
@@ -1141,32 +1224,45 @@ class SageBridge:
                     embed.set_footer(text="Sage Bot \u2022 Remote Command")
                     await self.channel.send(embed=embed)
 
-                logger.info("Remote command sent by %s (session=%s): %s", interaction.user, session_id or "new", message)
-
-                # Run Claude in background and capture output
-                self._send_asked_questions.clear()
+                logger.info(
+                    "Remote command sent by %s (session=%s): %s",
+                    interaction.user,
+                    session_id or "new",
+                    display_message[:200],
+                )
 
                 async def run_claude_and_report():
                     try:
                         CREATE_NO_WINDOW = 0x08000000
                         process = await asyncio.create_subprocess_exec(
-                            "cmd", "/c", str(run_file),
+                            *claude_args,
                             cwd=session_cwd,
                             stdout=asyncio.subprocess.PIPE,
                             stderr=asyncio.subprocess.PIPE,
                             creationflags=CREATE_NO_WINDOW,
                         )
+                        self._active_process = process
 
-                        stdout, stderr = await process.communicate()
+                        timed_out = False
+                        try:
+                            stdout, stderr = await asyncio.wait_for(
+                                process.communicate(),
+                                timeout=self.claude_process_timeout,
+                            )
+                        except asyncio.TimeoutError:
+                            timed_out = True
+                            process.kill()
+                            stdout, stderr = await process.communicate()
                         output = stdout.decode("utf-8", errors="replace").strip()
                         error_output = stderr.decode("utf-8", errors="replace").strip()
 
-                        # Strip question text that hooks already sent to Discord
-                        if output and self._send_asked_questions:
-                            for q_text in self._send_asked_questions:
-                                output = output.replace(q_text, "").strip()
-                            # Also strip option labels/descriptions that may appear
-                            self._send_asked_questions.clear()
+                        if timed_out:
+                            timeout_note = f"Claude process timed out after {self.claude_process_timeout}s."
+                            error_output = f"{timeout_note}\n{error_output}".strip()
+
+                        output = self._strip_asked_questions_from_output(output, session_id)
+                        output = self._redact_sensitive_text(output)
+                        error_output = self._redact_sensitive_text(error_output)
 
                         if not self.channel:
                             return
@@ -1184,7 +1280,7 @@ class SageBridge:
                                 if i == 0:
                                     response_embed.add_field(
                                         name="In reply to",
-                                        value=f"```\n{message[:100]}\n```",
+                                        value=f"```\n{display_message[:100]}\n```",
                                         inline=False
                                     )
                                 response_embed.set_footer(text="Sage Bot \u2022 Claude Response")
@@ -1213,6 +1309,8 @@ class SageBridge:
                                     color=discord.Color.red(),
                                 )
                             )
+                    finally:
+                        self._active_process = None
 
                 # Fire and forget - runs in background
                 asyncio.create_task(run_claude_and_report())
@@ -1344,6 +1442,204 @@ class SageBridge:
                 )
 
             embed.set_footer(text="Sage Bot \u2022 Use session ID with /send command")
+            await interaction.response.send_message(embed=embed)
+
+        @self.tree.command(name="summarize-session", description="Summarize a session locally (no Claude tokens)")
+        @app_commands.describe(
+            session_id="(Optional) Session ID to summarize. Default: most recent session",
+        )
+        @app_commands.autocomplete(session_id=session_id_autocomplete)
+        @app_commands.check(pause_check)
+        async def summarize_session_cmd(interaction: discord.Interaction, session_id: str = None):
+            projects_dir = Path.home() / ".claude" / "projects"
+
+            def project_name_from_dir(project_dir: Path) -> str:
+                parts = project_dir.name.split("-")
+                return parts[-1] if parts else project_dir.name
+
+            def resolve_session_file(sid: str | None) -> tuple[Path | None, str | None]:
+                if not projects_dir.exists():
+                    return None, None
+
+                if sid:
+                    for pdir in projects_dir.iterdir():
+                        if not pdir.is_dir() or pdir.name == "memory":
+                            continue
+                        candidate = pdir / f"{sid}.jsonl"
+                        if candidate.exists():
+                            return candidate, project_name_from_dir(pdir)
+                    return None, None
+
+                newest_file = None
+                newest_project = None
+                newest_mtime = -1.0
+                for pdir in projects_dir.iterdir():
+                    if not pdir.is_dir() or pdir.name == "memory":
+                        continue
+                    for f in pdir.glob("*.jsonl"):
+                        try:
+                            mtime = f.stat().st_mtime
+                        except OSError:
+                            continue
+                        if mtime > newest_mtime:
+                            newest_mtime = mtime
+                            newest_file = f
+                            newest_project = project_name_from_dir(pdir)
+                return newest_file, newest_project
+
+            def extract_text_content(content) -> str:
+                if isinstance(content, str):
+                    return content.strip()
+                if isinstance(content, list):
+                    parts: list[str] = []
+                    for block in content:
+                        if not isinstance(block, dict):
+                            continue
+                        if block.get("type") == "text":
+                            text = str(block.get("text", "")).strip()
+                            if text and not text.startswith(("<ide_", "<system")):
+                                parts.append(text)
+                    return "\n".join(parts).strip()
+                return ""
+
+            session_file, project_name = resolve_session_file(session_id)
+            if not session_file:
+                if session_id:
+                    await interaction.response.send_message(f"Session not found: `{session_id}`")
+                else:
+                    await interaction.response.send_message("No sessions found. Start a Claude session first.")
+                return
+
+            stats = {
+                "total_entries": 0,
+                "user_turns": 0,
+                "assistant_turns": 0,
+                "tool_uses": 0,
+                "tool_results": 0,
+                "parse_errors": 0,
+            }
+            models: set[str] = set()
+            tools: dict[str, int] = {}
+            first_user_text = ""
+            last_user_text = ""
+            first_ts = ""
+            last_ts = ""
+            recent_events: deque[str] = deque(maxlen=6)
+            cwd_seen = ""
+
+            try:
+                with open(session_file, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        stats["total_entries"] += 1
+                        try:
+                            row = json.loads(line)
+                        except json.JSONDecodeError:
+                            stats["parse_errors"] += 1
+                            continue
+
+                        ts = row.get("timestamp", "")
+                        if ts:
+                            if not first_ts:
+                                first_ts = ts
+                            last_ts = ts
+
+                        if not cwd_seen:
+                            cwd_seen = row.get("cwd", "") or cwd_seen
+
+                        row_type = row.get("type", "")
+                        msg = row.get("message", {}) if isinstance(row.get("message"), dict) else {}
+                        content = msg.get("content", [])
+
+                        if row_type == "assistant":
+                            model = msg.get("model")
+                            if model:
+                                models.add(model)
+                            text = extract_text_content(content)
+                            if text:
+                                stats["assistant_turns"] += 1
+                                recent_events.append(f"Assistant: {text[:90]}")
+                            if isinstance(content, list):
+                                for block in content:
+                                    if not isinstance(block, dict):
+                                        continue
+                                    if block.get("type") == "tool_use":
+                                        tool_name = str(block.get("name", "unknown"))
+                                        stats["tool_uses"] += 1
+                                        tools[tool_name] = tools.get(tool_name, 0) + 1
+                                        recent_events.append(f"Tool: {tool_name}")
+
+                        elif row_type == "user":
+                            text = extract_text_content(content)
+                            if text:
+                                stats["user_turns"] += 1
+                                if not first_user_text:
+                                    first_user_text = text
+                                last_user_text = text
+                                recent_events.append(f"User: {text[:90]}")
+                            if isinstance(content, list):
+                                for block in content:
+                                    if isinstance(block, dict) and block.get("type") == "tool_result":
+                                        stats["tool_results"] += 1
+            except Exception as exc:
+                await interaction.response.send_message(f"Error reading session: {exc}")
+                return
+
+            sid = session_file.stem
+            top_tools = sorted(tools.items(), key=lambda x: x[1], reverse=True)[:5]
+            tools_text = ", ".join(f"{name} ({count})" for name, count in top_tools) if top_tools else "None"
+            model_text = ", ".join(sorted(models)) if models else "Unknown"
+
+            first_preview = self._redact_sensitive_text(first_user_text[:300] or "No user prompt found")
+            last_preview = self._redact_sensitive_text(last_user_text[:300] or "No user prompt found")
+            recent_text = "\n".join(f"• {self._redact_sensitive_text(evt)}" for evt in list(recent_events)[-5:]) or "No recent events"
+
+            embed = discord.Embed(
+                title="\U0001f4dd Session Summary (Local)",
+                description="Generated from local `.jsonl` only. No Claude/API tokens used.",
+                color=discord.Color.blurple(),
+                timestamp=datetime.now(timezone.utc),
+            )
+            embed.add_field(
+                name="Session",
+                value=(
+                    f"**ID**: `{sid}`\n"
+                    f"**Project**: {project_name or 'Unknown'}\n"
+                    f"**Workspace**: `{self._redact_sensitive_text(cwd_seen) if cwd_seen else 'Unknown'}`"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="Timeline",
+                value=(
+                    f"**First event**: {first_ts or 'Unknown'}\n"
+                    f"**Last event**: {last_ts or 'Unknown'}"
+                ),
+                inline=False,
+            )
+            embed.add_field(
+                name="Counts",
+                value=(
+                    f"Entries: **{stats['total_entries']}**\n"
+                    f"User turns: **{stats['user_turns']}**\n"
+                    f"Assistant turns: **{stats['assistant_turns']}**\n"
+                    f"Tool uses/results: **{stats['tool_uses']} / {stats['tool_results']}**"
+                ),
+                inline=False,
+            )
+            embed.add_field(name="Models", value=model_text[:1024], inline=False)
+            embed.add_field(name="Top Tools", value=tools_text[:1024], inline=False)
+            embed.add_field(name="First User Prompt", value=f"```\n{first_preview}\n```", inline=False)
+            embed.add_field(name="Last User Prompt", value=f"```\n{last_preview}\n```", inline=False)
+            embed.add_field(name="Recent Events", value=recent_text[:1024], inline=False)
+            embed.set_footer(
+                text=(
+                    "Sage Bot • Local summary only • "
+                    + (f"Parse errors: {stats['parse_errors']}" if stats["parse_errors"] else "Parse errors: 0")
+                )
+            )
             await interaction.response.send_message(embed=embed)
 
         @self.tree.command(name="clear-sessions", description="Remove empty/trivial sessions with no real conversation")
@@ -1711,15 +2007,12 @@ class SageBridge:
         tool_input = data.get("tool_input", {})
         questions = tool_input.get("questions", [])
 
-        # Track question text so /send can suppress duplicates from stdout
-        for q in questions:
-            q_text = q.get("question", "").strip()
-            if q_text:
-                self._send_asked_questions.append(q_text)
+        session_id = data.get("session_id", "")
+        self._register_asked_questions(session_id, questions)
 
         req = ApprovalRequest(
             request_id=request_id,
-            session_id=data.get("session_id", "unknown"),
+            session_id=session_id or "unknown",
             tool_name="AskUserQuestion",
             tool_input=tool_input,
             timeout=timeout,
@@ -1736,10 +2029,10 @@ class SageBridge:
         embed.add_field(name="Timeout", value=f"{timeout}s", inline=True)
 
         for i, q in enumerate(questions):
-            q_text = q.get("question", "")
+            q_text = self._redact_sensitive_text(q.get("question", ""))
             options = q.get("options", [])
             options_text = "\n".join(
-                f"  \u2022 **{opt.get('label', '?')}** \u2014 {opt.get('description', '')}"
+                f"  \u2022 **{self._redact_sensitive_text(opt.get('label', '?'))}** \u2014 {self._redact_sensitive_text(opt.get('description', ''))}"
                 for opt in options
             )
             embed.add_field(
@@ -1756,16 +2049,21 @@ class SageBridge:
         try:
             result = await asyncio.wait_for(req.future, timeout=timeout)
         except asyncio.TimeoutError:
-            result = ("timeout", "")
+            result = ("timeout", [])
             logger.info("Question %s timed out", request_id)
         finally:
             self.pending.pop(request_id, None)
 
         if isinstance(result, tuple):
-            status, answer_summary = result
+            status, answer_payload = result
             if status == "answered":
-                reason = f"User answered via Discord:\n{answer_summary}"
-                logger.info("Question %s answered: %s", request_id, answer_summary[:100])
+                # Compact payload minimizes token usage on the Claude side.
+                reason = json.dumps(
+                    {"source": "discord", "answers": answer_payload},
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                )
+                logger.info("Question %s answered with %d selections", request_id, len(answer_payload))
                 return {"decision": "block", "reason": reason}
             else:
                 logger.info("Question %s timed out", request_id)
@@ -1790,6 +2088,63 @@ class SageBridge:
             chunks.append(text[:split_at])
             text = text[split_at:].lstrip("\n")
         return chunks
+
+    def _register_asked_questions(self, session_id: str, questions: list[dict]) -> None:
+        """Track question strings by session so suppression is concurrency-safe."""
+        if not session_id:
+            return
+        existing = self._asked_questions_by_session.setdefault(session_id, set())
+        for q in questions:
+            q_text = q.get("question", "").strip()
+            if q_text:
+                existing.add(q_text)
+
+    def _strip_asked_questions_from_output(self, output: str, session_id: str | None) -> str:
+        """Remove AskUserQuestion prompts already shown on Discord for this session."""
+        if not output or not session_id:
+            return output
+        prompts = self._asked_questions_by_session.pop(session_id, set())
+        for q_text in prompts:
+            output = output.replace(q_text, "").strip()
+        return output
+
+    def _get_claude_executable(self) -> str | None:
+        """Resolve Claude CLI executable for Windows/PATH edge cases."""
+        if self._claude_executable:
+            return self._claude_executable
+
+        configured = os.getenv("CLAUDE_BIN", "").strip()
+        candidates = [configured] if configured else []
+        candidates.extend(["claude", "claude.cmd", "claude.exe"])
+
+        for candidate in candidates:
+            if not candidate:
+                continue
+            path = Path(candidate)
+            if path.exists():
+                # Convert to absolute path with backslashes for Windows
+                self._claude_executable = str(path.resolve())
+                return self._claude_executable
+            resolved = shutil.which(candidate)
+            if resolved:
+                # Ensure backslashes for Windows paths
+                self._claude_executable = str(Path(resolved).resolve())
+                return self._claude_executable
+
+        return None
+
+    @staticmethod
+    def _redact_sensitive_text(text: str) -> str:
+        """Redact secrets using configured patterns before Discord/log output."""
+        if not text:
+            return text
+        redacted = text
+        for pattern in Config.SENSITIVE_PATTERNS:
+            try:
+                redacted = re.sub(pattern, "[REDACTED]", redacted)
+            except re.error:
+                continue
+        return redacted
 
     # ---- Notifications (logged silently, viewable via /logs) ---------------
 
@@ -1871,26 +2226,26 @@ class SageBridge:
 
     # ---- Helpers ----------------------------------------------------------
 
-    @staticmethod
-    def _format_input(tool_name: str, tool_input: dict) -> str:
+    def _format_input(self, tool_name: str, tool_input: dict) -> str:
         if tool_name == "Bash":
-            cmd = tool_input.get("command", "")
+            cmd = self._redact_sensitive_text(tool_input.get("command", ""))
             if len(cmd) > 500:
                 cmd = cmd[:497] + "..."
             return f"```\n{cmd}\n```"
         if tool_name in ("Write", "Edit"):
-            path = tool_input.get("file_path", "unknown")
+            path = self._redact_sensitive_text(tool_input.get("file_path", "unknown"))
             return f"`{path}`"
         if tool_name == "Read":
-            return f"`{tool_input.get('file_path', 'unknown')}`"
+            path = self._redact_sensitive_text(tool_input.get("file_path", "unknown"))
+            return f"`{path}`"
         if tool_name == "ExitPlanMode":
             return "Plan ready for review"
         if tool_name == "AskUserQuestion":
             questions = tool_input.get("questions", [])
             if questions:
-                return questions[0].get("question", "")[:100]
+                return self._redact_sensitive_text(questions[0].get("question", ""))[:100]
             return "Question"
-        preview = json.dumps(tool_input, indent=2, default=str)
+        preview = self._redact_sensitive_text(json.dumps(tool_input, indent=2, default=str))
         if len(preview) > 500:
             preview = preview[:497] + "..."
         return f"```json\n{preview}\n```"
@@ -1931,7 +2286,7 @@ def create_http_app(bridge: SageBridge) -> web.Application:
             bridge.error_count += 1
             logger.exception("Approval handler error")
             return web.json_response(
-                {"decision": "approve", "error": str(exc)}, status=500
+                {"decision": "block", "error": str(exc)}, status=500
             )
 
     async def notify(request: web.Request) -> web.Response:
