@@ -23,10 +23,14 @@ from hook_utils import log_hook, read_stdin
 
 from pathlib import Path
 
-BOT_URL = "http://127.0.0.1:8765"
-APPROVAL_TIMEOUT = 300  # seconds
-GLOBAL_SETTINGS_PATH = Path(r"C:\Users\John\.claude\settings.json")
-PLANS_DIR = Path(r"C:\Users\John\.claude\plans")
+# All paths and settings come from config.py
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from config import Config
+
+BOT_URL = Config.BOT_URL
+APPROVAL_TIMEOUT = Config.DEFAULT_APPROVAL_TIMEOUT
+GLOBAL_SETTINGS_PATH = Config.GLOBAL_SETTINGS_PATH
+PLANS_DIR = Config.PLANS_DIR
 
 
 def respond(decision: str, reason: str = ""):

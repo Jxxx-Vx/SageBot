@@ -1,31 +1,28 @@
 import json
 import logging
+import os
 import re
+import sys
 from pathlib import Path
 
-ROOT_DIR = Path(r"C:\Users\John\Desktop\remote")
-LOG_DIR = ROOT_DIR / "logs"
-LOG_DIR.mkdir(parents=True, exist_ok=True)
+# Import Config from parent directory
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from config import Config
+
+Config.LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 logging.basicConfig(
-    filename=str(LOG_DIR / "hooks.log"),
+    filename=str(Config.LOG_DIR / "hooks.log"),
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 
 logger = logging.getLogger("sage.hooks")
 
-SENSITIVE_PATTERNS = [
-    r'(?i)password[\s"\':=]+\S+',
-    r'(?i)token[\s"\':=]+\S+',
-    r'(?i)api[_-]?key[\s"\':=]+\S+',
-    r'(?i)secret[\s"\':=]+\S+',
-]
-
 
 def redact(text: str) -> str:
     """Redact sensitive patterns from text."""
-    for pattern in SENSITIVE_PATTERNS:
+    for pattern in Config.SENSITIVE_PATTERNS:
         text = re.sub(pattern, "[REDACTED]", text)
     return text
 
@@ -59,7 +56,6 @@ def format_tool_input(tool_name: str, tool_input: dict) -> str:
 
 def read_stdin() -> dict:
     """Read JSON hook data from stdin."""
-    import sys
     raw = sys.stdin.read()
     return json.loads(raw) if raw.strip() else {}
 

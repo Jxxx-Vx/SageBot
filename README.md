@@ -26,14 +26,15 @@ Your Phone (Discord)
 Discord's Servers
        ↓ ↑
 Your PC / Server
-  ├── sage.py (Discord bot + HTTP server on 127.0.0.1:8765)
-  ├── hooks/
-  │   ├── pre_tool_use.py   (sync - blocks for approval)
-  │   ├── post_tool_use.py  (async - notifications & task tracking)
-  │   ├── notification.py   (async - general notifications)
-  │   └── stop.py           (async - session stop events)
-  ├── config.py             (configuration: tokens, ports, timeouts)
-  └── .env                  (Discord bot token & channel ID)
+  ├── sage.py (Discord bot + HTTP server)
+  ├── config.py             (all paths, ports, timeouts — single source of truth)
+  ├── .env                  (Discord bot token & channel ID)
+  └── hooks/
+      ├── hook_utils.py     (shared logging, redaction, helpers)
+      ├── pre_tool_use.py   (sync - blocks for approval)
+      ├── post_tool_use.py  (async - notifications & task tracking)
+      ├── notification.py   (async - general notifications)
+      └── stop.py           (async - session stop events)
 ```
 
 - **Settings**: Global `~/.claude/settings.json` + project-local `.claude/settings.local.json`
@@ -197,16 +198,26 @@ Smart auto-approval for safe operations:
 ### Thanos Mode (`/thanos`)
 Approves ALL tool calls without any Discord prompting. Use when you want Claude to work completely autonomously.
 
+> **Note**: Ace and Thanos are mutually exclusive — enabling one disables the other.
+
 ### Pause Mode (`/pause`)
 Disables all commands except `/help` and `/pause`. The approval hook returns an empty response (`{}`), so Claude Code falls back to its default permission handling — it does **not** auto-approve anything.
 
 ## Configuration
 
 ### config.py
-Core settings are in `config.py`:
-- `HTTP_HOST` / `HTTP_PORT` — Local HTTP server (default: `127.0.0.1:8765`)
-- `DEFAULT_APPROVAL_TIMEOUT` — Button timeout in seconds (default: 300)
-- `SENSITIVE_PATTERNS` — Regex patterns to redact before sending to Discord
+All paths and settings are centralized in `config.py` — no hardcoded paths anywhere else. When setting up on a new machine, you only need to edit `config.py` and `.env`.
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `ROOT_DIR` | Auto-detected from `config.py` location | Project root directory |
+| `HTTP_HOST` / `HTTP_PORT` | `127.0.0.1` / `8765` | Local HTTP server for hook communication |
+| `BOT_URL` | `http://127.0.0.1:8765` | Full URL (derived from host/port) |
+| `DEFAULT_APPROVAL_TIMEOUT` | `300` (5 min) | How long approval buttons stay active |
+| `CLAUDE_DIR` | `~/.claude` | Claude Code config directory |
+| `GLOBAL_SETTINGS_PATH` | `~/.claude/settings.json` | Global Claude Code settings |
+| `PLANS_DIR` | `~/.claude/plans` | Plan files for ExitPlanMode |
+| `SENSITIVE_PATTERNS` | (see file) | Regex patterns to redact before sending to Discord |
 
 ### Allowed Bash Patterns
 Edit `.claude/settings.local.json` to add safe command patterns:

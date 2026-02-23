@@ -7,12 +7,15 @@ Notifies Discord when Claude finishes responding.
 import json
 import sys
 import os
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(__file__))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from hook_utils import log_hook, read_stdin
+from config import Config
 
-BOT_URL = "http://127.0.0.1:8765"
+BOT_URL = Config.BOT_URL
 
 
 def main():

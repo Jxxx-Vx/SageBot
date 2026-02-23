@@ -1,1 +1,3 @@
-CreateObject("Wscript.Shell").Run "C:\Users\John\Desktop\Remote\sage.bat", 0, False
+Set objShell = CreateObject("Wscript.Shell")
+strPath = CreateObject("Scripting.FileSystemObject").GetParentFolderName(WScript.ScriptFullName)
+objShell.Run """" & strPath & "\sage.bat""", 0, False

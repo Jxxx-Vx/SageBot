@@ -9,20 +9,27 @@ load_dotenv(ROOT_DIR / ".env")
 
 
 class Config:
+    # Project root
+    ROOT_DIR = ROOT_DIR
+
     # Discord
     DISCORD_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "")
     DISCORD_CHANNEL_ID = int(os.getenv("DISCORD_CHANNEL_ID", "0"))
 
-    # HTTP Server
-    HTTP_HOST = "127.0.0.1"  # localhost only
+    # HTTP Server (hooks communicate with bot on this address)
+    HTTP_HOST = "127.0.0.1"
     HTTP_PORT = 8765
+    BOT_URL = f"http://{HTTP_HOST}:{HTTP_PORT}"
 
     # Timeouts
     DEFAULT_APPROVAL_TIMEOUT = 300  # 5 minutes
     NOTIFICATION_TIMEOUT = 5
 
-    # Logging
+    # Paths
     LOG_DIR = ROOT_DIR / "logs"
+    CLAUDE_DIR = Path.home() / ".claude"
+    GLOBAL_SETTINGS_PATH = CLAUDE_DIR / "settings.json"
+    PLANS_DIR = CLAUDE_DIR / "plans"
 
     # Sensitive data patterns to redact before sending to Discord
     SENSITIVE_PATTERNS = [

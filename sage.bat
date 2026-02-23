@@ -1,6 +1,6 @@
 @echo off
 title Sage Bot - Discord Bridge
-cd /d "C:\Users\John\Desktop\Remote"
+cd /d "%~dp0"
 
 :start
 echo ========================================

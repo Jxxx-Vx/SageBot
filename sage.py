@@ -701,6 +701,8 @@ class SageBridge:
         @app_commands.check(pause_check)
         async def ace_cmd(interaction: discord.Interaction):
             self.ace_mode = not self.ace_mode
+            if self.ace_mode:
+                self.thanos_mode = False  # Mutually exclusive
             state = "ON" if self.ace_mode else "OFF"
             icon = "\u26a1" if self.ace_mode else "\U0001f6e1\ufe0f"
             embed = discord.Embed(
@@ -722,6 +724,8 @@ class SageBridge:
         @app_commands.check(pause_check)
         async def thanos_cmd(interaction: discord.Interaction):
             self.thanos_mode = not self.thanos_mode
+            if self.thanos_mode:
+                self.ace_mode = False  # Mutually exclusive
             state = "ON" if self.thanos_mode else "OFF"
             if self.thanos_mode:
                 embed = discord.Embed(
@@ -1181,7 +1185,7 @@ class SageBridge:
 
                 def project_dir_to_path(dir_name: str) -> str:
                     """Convert project dir name back to filesystem path.
-                    e.g. 'c--Users-John-Desktop-Remote' -> 'c:\\Users\\John\\Desktop\\Remote'
+                    e.g. 'c--Users-ABC-Desktop-Remote' -> 'c:\\Users\\ABC\\Desktop\\Remote'
                     """
                     parts = dir_name.split("--", 1)
                     if len(parts) == 2:
@@ -1421,7 +1425,7 @@ class SageBridge:
 
             def get_project_name(project_dir: Path) -> str:
                 """Extract readable project name from directory name."""
-                # e.g. 'c--Users-John-Desktop-Remote' -> 'Remote'
+                # e.g. 'c--Users-ABC-Desktop-Remote' -> 'Remote'
                 name = project_dir.name
                 parts = name.split("-")
                 # Get the last meaningful part
