@@ -1,162 +1,259 @@
 # Sage Bot - Discord Remote Control for Claude Code
 
-A Discord bot that enables remote control and management of Claude Code sessions through Discord, allowing you to interact with Claude Code from anywhere.
+A Discord bot that enables full remote control of Claude Code sessions through Discord. Approve tool executions, answer questions, send commands, and manage sessions — all from your phone.
 
 ## Features
 
-- **Remote Command Execution**: Send commands to Claude Code via Discord using `/send`
-- **Approval System**: Approve or deny tool executions (Read, Write, Edit, Bash, etc.) through Discord
-- **Interactive Questions**: Answer Claude's questions via Discord buttons
+- **Remote Command Execution**: Send commands to Claude Code via `/send` with auto-resume
+- **Approval System**: Approve or deny tool executions (Read, Write, Edit, Bash, etc.) through Discord buttons
+- **Interactive Questions**: Answer Claude's questions via Discord option buttons
+- **Reply & Stop**: Reply to Claude or stop a running session directly from Discord
 - **Ace Mode**: Auto-approve safe operations for faster workflows
-- **Pause Mode**: Temporarily disable all commands except `/help` and `/pause`
-- **Session Management**: Auto-resume sessions, list sessions, and clear trivial sessions
-- **Model Selection**: Choose between Opus, Sonnet, or Haiku models for `/send` commands
-- **Statistics & Usage**: Track approvals, tool usage, and token consumption
+- **Thanos Mode**: Approve ALL commands without any prompting
+- **Pause Mode**: Disable all commands — bot returns empty responses so Claude Code uses default permissions
+- **Session Management**: Auto-resume sessions, list sessions, summarize, and clear trivial ones
+- **Model Selection**: Choose between Opus, Sonnet, or Haiku models for `/send` and Reply
+- **Task Completion Notifications**: Automatic Discord notification when Claude finishes all tasks
+- **Process Tracking**: Progress updates for long-running `/send` commands (no extra Claude tokens)
 - **Multi-Project Support**: Manage multiple Claude Code projects from one Discord interface
+- **Token Usage Tracking**: View Claude token usage and estimated costs from local stats (zero API cost)
 
 ## Architecture
 
-- **Discord Bot**: `sage.py` - Main bot running Discord client + HTTP server on `127.0.0.1:8765`
-- **Hooks**:
-  - `hooks/pre_tool_use.py` - Synchronous approval routing
-  - `hooks/post_tool_use.py` - Post-execution notifications
-  - `hooks/notification.py` - General notifications
-  - `hooks/stop.py` - Stop event handling
+```
+Your Phone (Discord)
+       ↓ ↑
+Discord's Servers
+       ↓ ↑
+Your PC / Server
+  ├── sage.py (Discord bot + HTTP server on 127.0.0.1:8765)
+  ├── hooks/
+  │   ├── pre_tool_use.py   (sync - blocks for approval)
+  │   ├── post_tool_use.py  (async - notifications & task tracking)
+  │   ├── notification.py   (async - general notifications)
+  │   └── stop.py           (async - session stop events)
+  ├── config.py             (configuration: tokens, ports, timeouts)
+  └── .env                  (Discord bot token & channel ID)
+```
+
 - **Settings**: Global `~/.claude/settings.json` + project-local `.claude/settings.local.json`
 - **Auto-Start**: `sage.bat` (auto-restart loop) + `sage_hidden.vbs` (hidden mode) + Task Scheduler
 
 ## Setup
 
-1. **Install Dependencies**:
-   ```bash
-   pip install discord.py aiohttp python-dotenv
-   ```
+### 1. Install Dependencies
 
-2. **Configure Discord Bot**:
-   - Create a Discord bot at [Discord Developer Portal](https://discord.com/developers/applications)
-   - Copy bot token and channel ID
-   - Create `.env` file:
-     ```env
-     DISCORD_BOT_TOKEN=your_bot_token_here
-     DISCORD_CHANNEL_ID=your_channel_id_here
-     ```
+```bash
+pip install discord.py aiohttp python-dotenv requests
+```
 
-3. **Configure Claude Code Hooks**:
-   - Add hooks to `~/.claude/settings.json`:
-     ```json
-     {
-       "hooks": {
-         "pre_tool_use": "python c:/Users/John/Desktop/Remote/hooks/pre_tool_use.py",
-         "post_tool_use": "python c:/Users/John/Desktop/Remote/hooks/post_tool_use.py",
-         "notification": "python c:/Users/John/Desktop/Remote/hooks/notification.py",
-         "stop": "python c:/Users/John/Desktop/Remote/hooks/stop.py"
-       }
-     }
-     ```
+### 2. Configure Discord Bot
 
-4. **Start the Bot**:
-   ```bash
-   python sage.py
-   ```
+1. Create a Discord bot at the [Discord Developer Portal](https://discord.com/developers/applications)
+2. Enable **Message Content Intent** under Bot settings
+3. Invite the bot to your server with appropriate permissions
+4. Create a `.env` file in the project root:
 
-   Or use auto-restart:
-   ```bash
-   sage.bat
-   ```
+```env
+DISCORD_BOT_TOKEN=your_bot_token_here
+DISCORD_CHANNEL_ID=your_channel_id_here
+```
+
+### 3. Configure Claude Code Hooks
+
+Add hooks to `~/.claude/settings.json`. **Important**: Use forward slashes in paths, even on Windows — backslashes get mangled.
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Write|Edit|Read|Grep|Glob|AskUserQuestion|ExitPlanMode|WebSearch|WebFetch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python C:/path/to/hooks/pre_tool_use.py",
+            "timeout": 300
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python C:/path/to/hooks/post_tool_use.py",
+            "async": true
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python C:/path/to/hooks/stop.py",
+            "async": true
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python C:/path/to/hooks/notification.py",
+            "async": true
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+### 4. Start the Bot
+
+```bash
+python sage.py
+```
+
+Or use auto-restart (Windows):
+
+```bash
+sage.bat
+```
 
 ## Discord Commands
 
-### Core Commands
-- `/send <command>` - Send a command to Claude Code (auto-resumes last session)
-- `/help` - Display command reference
-- `/status` - Show bot health, mode, pending approvals, and uptime
-- `/logs` - View recent hook activity
+### Remote Control
+| Command | Description |
+|---------|-------------|
+| `/send <command>` | Send a command to Claude Code (auto-resumes last session) |
+| `/get-sessions` | List recent sessions with descriptions |
+| `/summarize-session` | Generate a local summary of a session (no Claude tokens) |
+| `/clear-sessions` | Remove trivial sessions (no real user messages) |
+| `/restart` | Restart the bot |
+
+### Monitoring & Info
+| Command | Description |
+|---------|-------------|
+| `/status` | Bot health, mode, pending approvals, process status, uptime |
+| `/usage` | Claude token usage and estimated costs (zero API cost) |
+| `/logs` | Recent hook activity |
 
 ### Modes
-- `/ace` - Toggle ace mode (auto-approve safe tools: Read, Write, Edit, Grep, Glob, allowed Bash patterns)
-- `/pause` - Toggle pause mode (disable all commands except `/help` and `/pause`)
-- `/model` - Set Claude model (Opus/Sonnet/Haiku) for `/send` and Reply button
-
-### Session Management
-- `/get-sessions [show_all]` - List recent sessions with descriptions
-- `/clear-sessions` - Remove trivial sessions (no real user messages)
+| Command | Description |
+|---------|-------------|
+| `/ace` | Toggle Ace mode — auto-approve safe tools |
+| `/thanos` | Toggle Thanos mode — approve ALL commands without prompting |
+| `/pause` | Toggle Pause mode — disable all commands except `/help` and `/pause` |
+| `/model` | Set Claude model (Opus/Sonnet/Haiku) for `/send` and Reply |
 
 ### Utilities
-- `/test` - Simulate approval request for testing
-- `/stats` - View approval and tool usage statistics
-- `/usage` - View Claude token usage and estimated costs
-- `/clear-logs` - Clear log files
-- `/clear-messages [limit]` - Bulk delete bot messages
-- `/restart` - Restart the bot
+| Command | Description |
+|---------|-------------|
+| `/help` | Show command reference |
+| `/test` | Simulate approval request for testing |
+| `/clear-logs` | Clear all log files |
+| `/clear-messages` | Bulk delete bot messages |
 
 ## How It Works
 
-1. **Command Flow**:
-   - User sends `/send "analyze this file"` on Discord
-   - Bot executes Claude Code with the command
-   - Claude Code runs and triggers hooks when tools are used
+### Approval Flow
+1. Claude Code calls a tool (e.g., Write, Bash)
+2. `pre_tool_use.py` hook sends approval request to the bot via HTTP
+3. Bot shows Approve/Deny buttons on Discord
+4. You tap a button on your phone
+5. Decision returned to Claude Code — tool executes or gets blocked
 
-2. **Approval Flow**:
-   - Claude Code calls a tool (e.g., Write, Bash)
-   - `pre_tool_use.py` hook sends approval request to Discord
-   - User clicks Approve/Deny button on Discord
-   - Decision sent back to Claude Code
-   - Tool executes or gets blocked
+### Question Flow
+1. Claude Code uses `AskUserQuestion` tool
+2. Hook sends question to Discord with option buttons + Try Again/Stop controls
+3. You select an option
+4. Answer returned to Claude as a block reason (Claude sees your answer without re-asking)
 
-3. **Question Flow**:
-   - Claude Code uses `AskUserQuestion` tool
-   - Hook sends question to Discord with option buttons
-   - User selects an option
-   - Answer returned to Claude as a block reason
+### Command Flow (`/send`)
+1. You type `/send "analyze this file"` on Discord
+2. Bot spawns Claude CLI subprocess with auto-resume
+3. Progress updates sent every 60 seconds (first at 30s) — no extra Claude tokens
+4. Claude's response shown in an embed with Reply and Stop buttons
+5. Tap Reply to send follow-up messages, or Stop to terminate
 
-## Ace Mode Behavior
+### Task Completion Notifications
+When Claude finishes all tasks in a todo list, the bot automatically sends a green notification embed listing completed tasks with a Reply button.
 
-When ace mode is enabled:
-- **Auto-approved**: Read (local files), Write, Edit, Grep, Glob, allowed Bash patterns
-- **Still prompts**: WebSearch, WebFetch, AskUserQuestion, ExitPlanMode, unknown Bash commands
-- **Always prompts**: Risky operations, interactive commands
+## Modes
+
+### Ace Mode (`/ace`)
+Smart auto-approval for safe operations:
+- **Auto-approved**: Write, Edit, Read (local files), Grep, Glob, WebSearch, allowed Bash patterns, safe command prefixes
+- **Still prompts**: AskUserQuestion, WebFetch, ExitPlanMode, unknown Bash commands
+- **Always prompts**: Risky or interactive operations
+
+### Thanos Mode (`/thanos`)
+Approves ALL tool calls without any Discord prompting. Use when you want Claude to work completely autonomously.
+
+### Pause Mode (`/pause`)
+Disables all commands except `/help` and `/pause`. The approval hook returns an empty response (`{}`), so Claude Code falls back to its default permission handling — it does **not** auto-approve anything.
 
 ## Configuration
+
+### config.py
+Core settings are in `config.py`:
+- `HTTP_HOST` / `HTTP_PORT` — Local HTTP server (default: `127.0.0.1:8765`)
+- `DEFAULT_APPROVAL_TIMEOUT` — Button timeout in seconds (default: 300)
+- `SENSITIVE_PATTERNS` — Regex patterns to redact before sending to Discord
 
 ### Allowed Bash Patterns
 Edit `.claude/settings.local.json` to add safe command patterns:
 ```json
 {
-  "allowedPrompts": [
-    {"tool": "Bash", "prompt": "git status"},
-    {"tool": "Bash", "prompt": "git diff:*"},
-    {"tool": "Bash", "prompt": "pytest:*"}
-  ]
+  "permissions": {
+    "allow": [
+      "Bash(git status)",
+      "Bash(git diff:*)",
+      "Bash(pytest:*)"
+    ]
+  }
 }
 ```
 
-### Timeout Settings
-Default approval timeout: 300 seconds (5 minutes)
-- Buttons disappear after timeout
-- Shows grey "Timed Out" embed
+Wildcard patterns use `:*` syntax — `git diff:*` matches any command starting with `git diff`.
 
-## Known Limitations
-
-- **ExitPlanMode**: Cannot bypass Claude Code's built-in plan review prompt (double-prompt issue)
-- **Wildcard Patterns**: Use `:*` syntax (e.g., `git diff:*`) not `*`
-- **Model Selection**: `/model` only affects `/send` and Reply button, not current Claude Code session
+### Approval Timeout
+Default: 300 seconds (5 minutes). After timeout:
+- Buttons disappear
+- Grey "Timed Out" embed replaces the original
+- Only shows if the request wasn't already resolved (no ghost timeout messages)
 
 ## Auto-Start (Windows)
 
-1. **Run on startup**:
-   - Use `sage_hidden.vbs` to run `sage.bat` without a visible window
-   - Add to Task Scheduler to start on login
+1. `sage.bat` — Auto-restart loop. If the bot crashes, it restarts automatically.
+2. `sage_hidden.vbs` — Runs `sage.bat` without a visible console window.
+3. **Task Scheduler** — Add `sage_hidden.vbs` to run on login for fully automatic startup.
 
-2. **Auto-restart**:
-   - `sage.bat` automatically restarts the bot if it crashes
-   - Use `/restart` command to manually restart
+## Known Limitations
+
+- **ExitPlanMode**: Cannot bypass Claude Code's built-in plan review prompt — always shows Claude Code's permission dialog even when the hook approves
+- **Hook Paths**: Must use forward slashes (`C:/Users/...`) in `settings.json` — backslashes get mangled even when doubled
+- **Model Selection**: `/model` only affects `/send` and Reply, not the current active Claude Code session
+- **Stop Hook**: May not fire consistently after context compaction — task completion detection uses PostToolUse instead
 
 ## Troubleshooting
 
-- **Double Prompts**: Ensure hook returns `{"decision": "approve"}` or `{"decision": "block"}`, NOT "allow"/"deny"
-- **Read Not Auto-Approving**: Check that file is within project directory (uses `_is_within_cwd()`)
-- **Wildcard Not Matching**: Use `:*` and parse with `pattern.split(":*")[0]`
-- **Bot Not Responding**: Check `logs/` directory for errors, verify `.env` configuration
+| Issue | Solution |
+|-------|----------|
+| Double prompts (Claude asks twice) | Ensure hook returns `{"decision": "approve"}` or `{"decision": "block"}` — NOT "allow" or "deny" |
+| Read not auto-approving in Ace mode | Check that file is within project directory (`_is_within_cwd()`) |
+| Wildcard not matching | Use `:*` syntax and parse with `pattern.split(":*")[0]` |
+| `[WinError 2]` on hooks | Use forward slashes in hook command paths in `settings.json` |
+| `[WinError 2]` on `/send` | Ensure Claude CLI is installed and `_get_claude_executable()` resolves the path |
+| Bot not responding | Check `logs/` directory for errors, verify `.env` configuration |
+| Timeout embed after approval | Already fixed — `on_timeout` guards with `future.done()` check |
 
 ## License
 

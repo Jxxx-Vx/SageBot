@@ -2,7 +2,9 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 
-ROOT_DIR = Path(r"C:\Users\John\Desktop\remote")
+# ROOT_DIR: Set this to your project directory if running from a different location.
+# By default, it uses the directory where this config.py file lives.
+ROOT_DIR = Path(__file__).resolve().parent
 load_dotenv(ROOT_DIR / ".env")
 
 

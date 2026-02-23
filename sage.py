@@ -1176,7 +1176,7 @@ class SageBridge:
         async def send_cmd(interaction: discord.Interaction, message: str, new: bool = False, session_id: str = None):
             try:
                 # Save command to file for logging
-                command_file = Path("C:/Users/John/Desktop/Remote/command.txt")
+                command_file = Config.ROOT_DIR / "command.txt"
                 command_file.write_text(message, encoding="utf-8")
 
                 def project_dir_to_path(dir_name: str) -> str:
@@ -1206,7 +1206,7 @@ class SageBridge:
                 # 1. Last session used via /send
                 # 2. Last session that received an approval
                 # 3. Most recently modified session file across all projects
-                session_cwd = "C:/Users/John/Desktop/Remote"  # default
+                session_cwd = str(Config.ROOT_DIR)  # default
                 if not new and not session_id:
                     # Priority 1: last /send session
                     if self.last_send_session:
