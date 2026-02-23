@@ -10,6 +10,7 @@ Slash commands:
   /status         - Show bot health and pending approvals
   /logs           - Show recent hook activity
   /ace            - Toggle Ace mode (only prompt when Claude is genuinely stuck)
+  /thanos         - Toggle Thanos mode (approve ALL commands without prompting)
   /pause          - Toggle Pause mode (approval bridge behaves as if bot is off)
   /model          - Set Claude model (Opus/Sonnet/Haiku) for /send and Reply
   /test           - Simulate an approval request to verify the round-trip
@@ -167,17 +168,17 @@ class ApprovalView(discord.ui.View):
             ))
             logger.info("Approval %s timed out -> block", self.request_id)
 
-        # Remove buttons and show timeout indicator
-        if self.message:
-            try:
-                timeout_embed = discord.Embed(
-                    title="\u23f0 Request Timed Out",
-                    description=f"**{req.tool_name if req else 'Unknown'}** approval expired after {self.timeout:.0f}s",
-                    color=discord.Color.dark_grey(),
-                )
-                await self.message.edit(embed=timeout_embed, view=None)
-            except Exception:
-                pass
+            # Only show timeout embed if not already resolved
+            if self.message:
+                try:
+                    timeout_embed = discord.Embed(
+                        title="\u23f0 Request Timed Out",
+                        description=f"**{req.tool_name if req else 'Unknown'}** approval expired after {self.timeout:.0f}s",
+                        color=discord.Color.dark_grey(),
+                    )
+                    await self.message.edit(embed=timeout_embed, view=None)
+                except Exception:
+                    pass
 
 
 class QuestionView(discord.ui.View):
@@ -329,17 +330,17 @@ class QuestionView(discord.ui.View):
             req.future.set_result(("timeout", []))
             logger.info("Question %s timed out", self.request_id)
 
-        # Remove buttons and show timeout indicator
-        if self.message:
-            try:
-                timeout_embed = discord.Embed(
-                    title="\u23f0 Question Timed Out",
-                    description=f"Question expired after {self.timeout:.0f}s",
-                    color=discord.Color.dark_grey(),
-                )
-                await self.message.edit(embed=timeout_embed, view=None)
-            except Exception:
-                pass
+            # Only show timeout embed if not already resolved
+            if self.message:
+                try:
+                    timeout_embed = discord.Embed(
+                        title="\u23f0 Question Timed Out",
+                        description=f"Question expired after {self.timeout:.0f}s",
+                        color=discord.Color.dark_grey(),
+                    )
+                    await self.message.edit(embed=timeout_embed, view=None)
+                except Exception:
+                    pass
 
 
 class ReplyModal(discord.ui.Modal, title="Reply to Claude"):
@@ -406,6 +407,7 @@ class ReplyModal(discord.ui.Modal, title="Reply to Claude"):
                     creationflags=CREATE_NO_WINDOW,
                 )
                 bridge._active_process = process
+                bridge._start_process_tracking(msg)
                 timed_out = False
                 try:
                     stdout, stderr = await asyncio.wait_for(
@@ -469,7 +471,7 @@ class ReplyModal(discord.ui.Modal, title="Reply to Claude"):
                         color=discord.Color.red(),
                     ))
             finally:
-                bridge._active_process = None
+                bridge._stop_process_tracking()
 
         asyncio.create_task(run_and_report())
         logger.info(
@@ -511,7 +513,6 @@ class ReplyView(discord.ui.View):
         else:
             await interaction.response.send_message("No active Claude process to stop.", ephemeral=True)
 
-
 # ---------------------------------------------------------------------------
 # Core bridge
 # ---------------------------------------------------------------------------
@@ -528,7 +529,8 @@ class SageBridge:
         self.history: deque[HistoryEntry] = deque(maxlen=50)
         self.notification_log: deque[dict] = deque(maxlen=100)
         self.ace_mode = False  # Ace mode: only prompt when genuinely stuck
-        self.paused = False    # Pause mode: auto-approve and ignore notifications
+        self.thanos_mode = False  # Thanos mode: approve everything without prompting
+        self.paused = False    # Pause mode: returns empty {} so Claude Code uses defaults
         self.start_time = time.time()
         self.request_count = 0
         self.error_count = 0
@@ -542,6 +544,9 @@ class SageBridge:
         self.claude_process_timeout = max(30, int(os.getenv("CLAUDE_PROCESS_TIMEOUT", "900")))
         self._claude_executable: str | None = None
         self._active_process: asyncio.subprocess.Process | None = None  # Running Claude subprocess
+        self._process_start_time: float | None = None  # When current process started
+        self._process_command: str | None = None  # Command being executed
+        self._progress_task: asyncio.Task | None = None  # Background task for progress updates
 
         # Register events and commands
         self.bot.event(self.on_ready)
@@ -603,7 +608,8 @@ class SageBridge:
                 name="\u2699\ufe0f Control & Settings",
                 value=(
                     "`/ace` - Toggle smart auto-approval mode\n"
-                    "`/pause` - Toggle pause mode (auto-approve all)\n"
+                    "`/thanos` - Toggle Thanos mode (approve everything)\n"
+                    "`/pause` - Toggle pause mode (disable all commands)\n"
                     "`/model` - Set Claude model (Opus/Sonnet/Haiku)"
                 ),
                 inline=False
@@ -639,18 +645,52 @@ class SageBridge:
         @app_commands.check(pause_check)
         async def status_cmd(interaction: discord.Interaction):
             health = self.health_data()
+
+            # Determine color based on process status
+            if self._active_process and self._active_process.returncode is None:
+                color = discord.Color.green()  # Running
+            elif health["paused"]:
+                color = discord.Color.dark_grey()  # Paused
+            else:
+                color = discord.Color.blue()  # Idle
+
             embed = discord.Embed(
                 title="Sage Bot Status",
-                color=discord.Color.blue(),
+                color=color,
                 timestamp=datetime.now(timezone.utc),
             )
+
             if health["paused"]:
                 mode = "\u23f8\ufe0f Paused"
+            elif self.thanos_mode:
+                mode = "\U0001f91c Thanos"
             else:
                 mode = "\u26a1 Ace" if health["ace_mode"] else "\U0001f6e1\ufe0f Sage"
             embed.add_field(name="Mode", value=mode, inline=True)
             embed.add_field(name="Uptime", value=f"{health['uptime_seconds']:.0f}s", inline=True)
             embed.add_field(name="Discord", value="Connected" if health["discord_connected"] else "Disconnected", inline=True)
+
+            # Process status
+            if self._active_process and self._active_process.returncode is None:
+                if self._process_start_time:
+                    elapsed = int(time.time() - self._process_start_time)
+                    minutes = elapsed // 60
+                    seconds = elapsed % 60
+                    duration = f"{minutes}m {seconds}s"
+                else:
+                    duration = "unknown"
+
+                process_status = f"\U0001f7e2 Running ({duration})"
+                embed.add_field(name="Process", value=process_status, inline=False)
+
+                if self._process_command:
+                    cmd_preview = self._process_command[:80]
+                    if len(self._process_command) > 80:
+                        cmd_preview += "..."
+                    embed.add_field(name="Command", value=f"`{cmd_preview}`", inline=False)
+            else:
+                embed.add_field(name="Process", value="\u26aa Idle", inline=False)
+
             embed.add_field(name="Pending", value=str(health["pending_approvals"]), inline=True)
             embed.add_field(name="Total Requests", value=str(health["total_requests"]), inline=True)
             embed.add_field(name="Errors", value=str(health["errors"]), inline=True)
@@ -677,6 +717,32 @@ class SageBridge:
             embed.set_footer(text="Sage Bot")
             await interaction.response.send_message(embed=embed)
             logger.info("Ace mode toggled: %s", state)
+
+        @self.tree.command(name="thanos", description="Toggle Thanos mode (approve ALL commands without prompting)")
+        @app_commands.check(pause_check)
+        async def thanos_cmd(interaction: discord.Interaction):
+            self.thanos_mode = not self.thanos_mode
+            state = "ON" if self.thanos_mode else "OFF"
+            if self.thanos_mode:
+                embed = discord.Embed(
+                    title="\U0001f91c Thanos Mode: ON",
+                    description=(
+                        "**All commands auto-approved.** No prompts, no questions.\n"
+                        "Claude has full control. Use with caution."
+                    ),
+                    color=discord.Color.purple(),
+                    timestamp=datetime.now(timezone.utc),
+                )
+            else:
+                embed = discord.Embed(
+                    title="\U0001f6e1\ufe0f Thanos Mode: OFF",
+                    description="Approval prompts restored. Commands require Discord approval again.",
+                    color=discord.Color.orange(),
+                    timestamp=datetime.now(timezone.utc),
+                )
+            embed.set_footer(text="Sage Bot")
+            await interaction.response.send_message(embed=embed)
+            logger.info("Thanos mode toggled: %s", state)
 
         @self.tree.command(name="pause", description="Toggle Pause mode (auto-approve and ignore notifications)")
         async def pause_cmd(interaction: discord.Interaction):
@@ -1242,6 +1308,7 @@ class SageBridge:
                             creationflags=CREATE_NO_WINDOW,
                         )
                         self._active_process = process
+                        self._start_process_tracking(message)
 
                         timed_out = False
                         try:
@@ -1310,7 +1377,7 @@ class SageBridge:
                                 )
                             )
                     finally:
-                        self._active_process = None
+                        self._stop_process_tracking()
 
                 # Fire and forget - runs in background
                 asyncio.create_task(run_claude_and_report())
@@ -1880,6 +1947,11 @@ class SageBridge:
         if sid:
             self.last_approved_session = sid
 
+        # Thanos mode: approve everything without prompting
+        if self.thanos_mode:
+            logger.info("Thanos mode: auto-approving %s", tool_name)
+            return {"decision": "approve", "reason": "thanos_mode"}
+
         # Ace mode: skip Discord for tools that would be auto-approved
         if self.ace_mode and self._ace_auto_approve(data):
             logger.info("Ace mode: auto-approving %s", tool_name)
@@ -2107,6 +2179,66 @@ class SageBridge:
         for q_text in prompts:
             output = output.replace(q_text, "").strip()
         return output
+
+    async def _send_progress_updates(self):
+        """Send periodic 'still working...' messages for long-running processes."""
+        try:
+            # Wait 30 seconds before first update
+            await asyncio.sleep(30)
+
+            while self._active_process and self._active_process.returncode is None:
+                if not self.channel or not self._process_start_time:
+                    break
+
+                elapsed = int(time.time() - self._process_start_time)
+                minutes = elapsed // 60
+                seconds = elapsed % 60
+
+                embed = discord.Embed(
+                    title="\u23f3 Claude Still Working...",
+                    description=f"Process running for {minutes}m {seconds}s",
+                    color=discord.Color.blue(),
+                    timestamp=datetime.now(timezone.utc),
+                )
+
+                if self._process_command:
+                    cmd_preview = self._process_command[:100]
+                    if len(self._process_command) > 100:
+                        cmd_preview += "..."
+                    embed.add_field(name="Command", value=f"```\n{cmd_preview}\n```", inline=False)
+
+                embed.set_footer(text="Sage Bot \u2022 Progress Update")
+                await self.channel.send(embed=embed)
+
+                # Send updates every 60 seconds
+                await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.error("Error in progress updates: %s", e)
+
+    def _start_process_tracking(self, command: str):
+        """Start tracking a Claude process and send progress updates."""
+        self._process_start_time = time.time()
+        self._process_command = command
+
+        # Cancel any existing progress task
+        if self._progress_task and not self._progress_task.done():
+            self._progress_task.cancel()
+
+        # Start new progress update task
+        self._progress_task = asyncio.create_task(self._send_progress_updates())
+
+    def _stop_process_tracking(self):
+        """Stop tracking the current process."""
+        self._process_start_time = None
+        self._process_command = None
+        self._active_process = None
+
+        # Cancel progress updates
+        if self._progress_task and not self._progress_task.done():
+            self._progress_task.cancel()
+            self._progress_task = None
 
     def _get_claude_executable(self) -> str | None:
         """Resolve Claude CLI executable for Windows/PATH edge cases."""
