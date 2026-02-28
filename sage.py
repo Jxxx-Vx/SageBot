@@ -971,15 +971,96 @@ class SageBridge:
         @self.tree.command(name="usage", description="Show Claude token usage and estimated costs (zero API cost)")
         @app_commands.check(pause_check)
         async def usage_cmd(interaction: discord.Interaction):
-            stats_file = Path.home() / ".claude" / "stats-cache.json"
-            if not stats_file.exists():
-                await interaction.response.send_message("No usage data found. Claude hasn't stored stats yet.")
-                return
+            await interaction.response.defer()
 
-            try:
-                data = json.loads(stats_file.read_text(encoding="utf-8"))
-            except Exception as e:
-                await interaction.response.send_message(f"Error reading stats: {e}")
+            def _parse_sessions() -> dict:
+                """Parse all JSONL session files for token usage (runs in thread)."""
+                projects_dir = Config.CLAUDE_DIR / "projects"
+                if not projects_dir.exists():
+                    return {}
+
+                model_usage = {}  # {model: {input, output, cache_read, cache_create}}
+                daily_usage = {}  # {date: {model: {input, output, cache_read, cache_create}}}
+                session_count = 0
+                message_count = 0
+                first_date = None
+                dates_with_sessions = {}  # {date: set(session_ids)}
+
+                for project_dir in projects_dir.iterdir():
+                    if not project_dir.is_dir() or project_dir.name == "memory":
+                        continue
+                    for jsonl_file in project_dir.glob("*.jsonl"):
+                        session_count += 1
+                        session_id = jsonl_file.stem
+                        try:
+                            with open(jsonl_file, "r", encoding="utf-8") as f:
+                                for line in f:
+                                    try:
+                                        data = json.loads(line)
+                                    except (json.JSONDecodeError, ValueError):
+                                        continue
+
+                                    if data.get("type") != "assistant":
+                                        continue
+                                    msg = data.get("message", {})
+                                    usage = msg.get("usage", {})
+                                    model = msg.get("model", "unknown")
+                                    inp = usage.get("input_tokens", 0)
+                                    out = usage.get("output_tokens", 0)
+                                    cr = usage.get("cache_read_input_tokens", 0)
+                                    cc = usage.get("cache_creation_input_tokens", 0)
+
+                                    if not (inp or out):
+                                        continue
+
+                                    message_count += 1
+                                    ts = data.get("timestamp", "")[:10]
+
+                                    # Track first date
+                                    if ts and (first_date is None or ts < first_date):
+                                        first_date = ts
+
+                                    # Track sessions per day
+                                    if ts:
+                                        if ts not in dates_with_sessions:
+                                            dates_with_sessions[ts] = set()
+                                        dates_with_sessions[ts].add(session_id)
+
+                                    # Accumulate per-model totals
+                                    if model not in model_usage:
+                                        model_usage[model] = {"input": 0, "output": 0, "cache_read": 0, "cache_create": 0}
+                                    model_usage[model]["input"] += inp
+                                    model_usage[model]["output"] += out
+                                    model_usage[model]["cache_read"] += cr
+                                    model_usage[model]["cache_create"] += cc
+
+                                    # Accumulate daily per-model
+                                    if ts:
+                                        if ts not in daily_usage:
+                                            daily_usage[ts] = {}
+                                        if model not in daily_usage[ts]:
+                                            daily_usage[ts][model] = {"input": 0, "output": 0, "cache_read": 0, "cache_create": 0}
+                                        daily_usage[ts][model]["input"] += inp
+                                        daily_usage[ts][model]["output"] += out
+                                        daily_usage[ts][model]["cache_read"] += cr
+                                        daily_usage[ts][model]["cache_create"] += cc
+                        except Exception:
+                            continue
+
+                return {
+                    "model_usage": model_usage,
+                    "daily_usage": daily_usage,
+                    "session_count": session_count,
+                    "message_count": message_count,
+                    "first_date": first_date,
+                    "dates_with_sessions": {d: len(s) for d, s in dates_with_sessions.items()},
+                }
+
+            # Run parsing in a thread to avoid blocking the event loop
+            data = await asyncio.get_event_loop().run_in_executor(None, _parse_sessions)
+
+            if not data or not data.get("model_usage"):
+                await interaction.followup.send("No usage data found. No session files to parse.")
                 return
 
             def fmt_tokens(n: int) -> str:
@@ -1003,59 +1084,45 @@ class SageBridge:
                 "claude-haiku-4-5-20251001": "Haiku 4.5",
             }
 
+            today = datetime.now().strftime("%Y-%m-%d")
             embed = discord.Embed(
                 title="\U0001f4ca Claude Usage & Cost",
-                description=f"Last updated: {data.get('lastComputedDate', '?')}",
+                description=f"Computed live from {data['session_count']} sessions",
                 color=discord.Color.blue(),
                 timestamp=datetime.now(timezone.utc),
             )
 
-            # Overall stats
-            total_sessions = data.get("totalSessions", 0)
-            total_messages = data.get("totalMessages", 0)
-            first_date = data.get("firstSessionDate", "")[:10]
-            longest = data.get("longestSession", {})
-            longest_dur = longest.get("duration", 0)
-            longest_h = longest_dur // 3_600_000
-            longest_m = (longest_dur % 3_600_000) // 60_000
+            # Overview
             embed.add_field(
                 name="\U0001f4cb Overview",
                 value=(
-                    f"**Sessions**: {total_sessions}\n"
-                    f"**Messages**: {total_messages:,}\n"
-                    f"**Since**: {first_date}\n"
-                    f"**Longest session**: {longest_h}h {longest_m}m"
+                    f"**Sessions**: {data['session_count']}\n"
+                    f"**Messages**: {data['message_count']:,}\n"
+                    f"**Since**: {data['first_date'] or '?'}"
                 ),
                 inline=False,
             )
 
             # Per-model breakdown with cost
-            model_usage = data.get("modelUsage", {})
             total_cost = 0.0
-            for model_id, usage in model_usage.items():
+            for model_id, usage in sorted(data["model_usage"].items()):
                 name = model_names.get(model_id, model_id)
-                input_t = usage.get("inputTokens", 0)
-                output_t = usage.get("outputTokens", 0)
-                cache_read = usage.get("cacheReadInputTokens", 0)
-                cache_create = usage.get("cacheCreationInputTokens", 0)
-
-                # Estimate cost
                 rates = pricing.get(model_id, {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0})
                 cost = (
-                    input_t * rates["input"]
-                    + output_t * rates["output"]
-                    + cache_read * rates["cache_read"]
-                    + cache_create * rates["cache_write"]
+                    usage["input"] * rates["input"]
+                    + usage["output"] * rates["output"]
+                    + usage["cache_read"] * rates["cache_read"]
+                    + usage["cache_create"] * rates["cache_write"]
                 ) / 1_000_000
                 total_cost += cost
 
                 embed.add_field(
                     name=f"\U0001f9e0 {name} \u2022 ~${cost:.2f}",
                     value=(
-                        f"**Input**: {fmt_tokens(input_t)} \u2022 "
-                        f"**Output**: {fmt_tokens(output_t)}\n"
-                        f"**Cache Read**: {fmt_tokens(cache_read)} \u2022 "
-                        f"**Cache Write**: {fmt_tokens(cache_create)}"
+                        f"**Input**: {fmt_tokens(usage['input'])} \u2022 "
+                        f"**Output**: {fmt_tokens(usage['output'])}\n"
+                        f"**Cache Read**: {fmt_tokens(usage['cache_read'])} \u2022 "
+                        f"**Cache Write**: {fmt_tokens(usage['cache_create'])}"
                     ),
                     inline=False,
                 )
@@ -1068,50 +1135,50 @@ class SageBridge:
             )
 
             # Today's activity
-            daily = data.get("dailyActivity", [])
-            daily_tokens = data.get("dailyModelTokens", [])
-            today = datetime.now().strftime("%Y-%m-%d")
-            today_data = next((d for d in daily if d["date"] == today), None)
-            today_tokens = next((d for d in daily_tokens if d["date"] == today), None)
-
-            today_parts = []
-            if today_data:
-                today_parts.append(
-                    f"**Messages**: {today_data.get('messageCount', 0):,} \u2022 "
-                    f"**Sessions**: {today_data.get('sessionCount', 0)} \u2022 "
-                    f"**Tool Calls**: {today_data.get('toolCallCount', 0):,}"
-                )
-            if today_tokens:
-                token_strs = []
-                for m, t in today_tokens.get("tokensByModel", {}).items():
-                    token_strs.append(f"{model_names.get(m, m)}: {fmt_tokens(t)}")
-                today_parts.append("**Tokens**: " + " \u2022 ".join(token_strs))
-
-            if today_parts:
+            today_models = data["daily_usage"].get(today, {})
+            today_sessions = data["dates_with_sessions"].get(today, 0)
+            if today_models:
+                today_input = sum(u["input"] for u in today_models.values())
+                today_output = sum(u["output"] for u in today_models.values())
+                today_cache_r = sum(u["cache_read"] for u in today_models.values())
+                today_cache_c = sum(u["cache_create"] for u in today_models.values())
+                today_cost = 0.0
+                for m, u in today_models.items():
+                    r = pricing.get(m, {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0})
+                    today_cost += (u["input"] * r["input"] + u["output"] * r["output"]
+                                   + u["cache_read"] * r["cache_read"] + u["cache_create"] * r["cache_write"]) / 1_000_000
                 embed.add_field(
-                    name="\U0001f4c5 Today",
-                    value="\n".join(today_parts),
+                    name=f"\U0001f4c5 Today \u2022 ~${today_cost:.2f}",
+                    value=(
+                        f"**Sessions**: {today_sessions} \u2022 "
+                        f"**Input**: {fmt_tokens(today_input)} \u2022 "
+                        f"**Output**: {fmt_tokens(today_output)}\n"
+                        f"**Cache Read**: {fmt_tokens(today_cache_r)} \u2022 "
+                        f"**Cache Write**: {fmt_tokens(today_cache_c)}"
+                    ),
                     inline=False,
                 )
 
-            # Daily cost trend (last 5 days)
-            daily_costs = []
-            for day in daily_tokens[-5:]:
-                day_cost = 0.0
-                for m, t in day.get("tokensByModel", {}).items():
-                    # Rough estimate: use output token rate as average
-                    rates = pricing.get(m, {"output": 0})
-                    day_cost += t * rates["output"] / 1_000_000
-                daily_costs.append(f"`{day['date'][-5:]}` ${day_cost:.2f}")
-            if daily_costs:
+            # Daily cost trend (last 7 days)
+            sorted_days = sorted(data["daily_usage"].keys())
+            recent_days = sorted_days[-7:]
+            if recent_days:
+                daily_costs = []
+                for day in recent_days:
+                    day_cost = 0.0
+                    for m, u in data["daily_usage"][day].items():
+                        r = pricing.get(m, {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0})
+                        day_cost += (u["input"] * r["input"] + u["output"] * r["output"]
+                                     + u["cache_read"] * r["cache_read"] + u["cache_create"] * r["cache_write"]) / 1_000_000
+                    daily_costs.append(f"`{day[-5:]}` ${day_cost:.2f}")
                 embed.add_field(
-                    name="\U0001f4c8 Daily Trend (est.)",
+                    name="\U0001f4c8 Daily Trend (last 7 days)",
                     value=" \u2022 ".join(daily_costs),
                     inline=False,
                 )
 
-            embed.set_footer(text="Sage Bot \u2022 Read from local cache (0 API tokens used) \u2022 Costs are estimates")
-            await interaction.response.send_message(embed=embed)
+            embed.set_footer(text="Sage Bot \u2022 Parsed from session files (always up-to-date) \u2022 Costs are estimates")
+            await interaction.followup.send(embed=embed)
 
         async def session_id_autocomplete(
             interaction: discord.Interaction, current: str
