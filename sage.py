@@ -530,7 +530,7 @@ class SageBridge:
         self.notification_log: deque[dict] = deque(maxlen=100)
         self.ace_mode = False  # Ace mode: only prompt when genuinely stuck
         self.thanos_mode = False  # Thanos mode: approve everything without prompting
-        self.paused = False    # Pause mode: returns empty {} so Claude Code uses defaults
+        self.paused = True     # Pause mode: starts paused by default, use /pause to resume
         self.start_time = time.time()
         self.request_count = 0
         self.error_count = 0
