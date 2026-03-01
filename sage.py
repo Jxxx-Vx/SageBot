@@ -11,6 +11,7 @@ Slash commands:
   /logs           - Show recent hook activity
   /ace            - Toggle Ace mode (only prompt when Claude is genuinely stuck)
   /thanos         - Toggle Thanos mode (approve ALL commands without prompting)
+  /verbose        - Toggle Verbose mode (detailed embeds, compact by default)
   /pause          - Toggle Pause mode (approval bridge behaves as if bot is off)
   /model          - Set Claude model (Opus/Sonnet/Haiku) for /send and Reply
   /test           - Simulate an approval request to verify the round-trip
@@ -435,19 +436,25 @@ class ReplyModal(discord.ui.Modal, title="Reply to Claude"):
                 if output:
                     chunks = bridge._split_message(output, 1900)
                     for i, chunk in enumerate(chunks):
-                        resp_embed = discord.Embed(
-                            title="\U0001f916 Claude's Response" if i == 0 else "\U0001f916 Response (continued)",
-                            description=f"```\n{chunk}\n```",
-                            color=discord.Color.blue(),
-                            timestamp=datetime.now(timezone.utc),
-                        )
-                        if i == 0:
-                            resp_embed.add_field(
-                                name="In reply to",
-                                value=f"```\n{display_msg[:100]}\n```",
-                                inline=False,
+                        if bridge.verbose_mode:
+                            resp_embed = discord.Embed(
+                                title="\U0001f916 Claude's Response" if i == 0 else "\U0001f916 Response (continued)",
+                                description=f"```\n{chunk}\n```",
+                                color=discord.Color.blue(),
+                                timestamp=datetime.now(timezone.utc),
                             )
-                        resp_embed.set_footer(text="Sage Bot \u2022 Claude Response")
+                            if i == 0:
+                                resp_embed.add_field(
+                                    name="In reply to",
+                                    value=f"```\n{display_msg[:100]}\n```",
+                                    inline=False,
+                                )
+                            resp_embed.set_footer(text="Sage Bot \u2022 Claude Response")
+                        else:
+                            resp_embed = discord.Embed(
+                                description=f"```\n{chunk}\n```",
+                                color=discord.Color.blue(),
+                            )
                         # Attach reply button to last chunk
                         view = ReplyView(bridge, self.session_id, cwd) if i == len(chunks) - 1 else None
                         await bridge.channel.send(embed=resp_embed, view=view)
@@ -531,6 +538,7 @@ class SageBridge:
         self.ace_mode = False  # Ace mode: only prompt when genuinely stuck
         self.thanos_mode = False  # Thanos mode: approve everything without prompting
         self.paused = True     # Pause mode: starts paused by default, use /pause to resume
+        self.verbose_mode = False  # Verbose mode: show full embeds (compact by default)
         self.start_time = time.time()
         self.request_count = 0
         self.error_count = 0
@@ -609,6 +617,7 @@ class SageBridge:
                 value=(
                     "`/ace` - Toggle smart auto-approval mode\n"
                     "`/thanos` - Toggle Thanos mode (approve everything)\n"
+                    "`/verbose` - Toggle verbose embeds (compact by default)\n"
                     "`/pause` - Toggle pause mode (disable all commands)\n"
                     "`/model` - Set Claude model (Opus/Sonnet/Haiku)"
                 ),
@@ -642,7 +651,6 @@ class SageBridge:
             await interaction.response.send_message(embed=embed)
 
         @self.tree.command(name="status", description="Show Sage Bot health and pending approvals")
-        @app_commands.check(pause_check)
         async def status_cmd(interaction: discord.Interaction):
             health = self.health_data()
 
@@ -666,7 +674,9 @@ class SageBridge:
                 mode = "\U0001f91c Thanos"
             else:
                 mode = "\u26a1 Ace" if health["ace_mode"] else "\U0001f6e1\ufe0f Sage"
+            verbose = "\U0001f4dd Verbose" if self.verbose_mode else "\U0001f4dd Compact"
             embed.add_field(name="Mode", value=mode, inline=True)
+            embed.add_field(name="View", value=verbose, inline=True)
             embed.add_field(name="Uptime", value=f"{health['uptime_seconds']:.0f}s", inline=True)
             embed.add_field(name="Discord", value="Connected" if health["discord_connected"] else "Disconnected", inline=True)
 
@@ -747,6 +757,29 @@ class SageBridge:
             embed.set_footer(text="Sage Bot")
             await interaction.response.send_message(embed=embed)
             logger.info("Thanos mode toggled: %s", state)
+
+        @self.tree.command(name="verbose", description="Toggle Verbose mode (detailed embeds)")
+        @app_commands.check(pause_check)
+        async def verbose_cmd(interaction: discord.Interaction):
+            self.verbose_mode = not self.verbose_mode
+            state = "ON" if self.verbose_mode else "OFF"
+            if self.verbose_mode:
+                embed = discord.Embed(
+                    title="\U0001f4dd Verbose Mode: ON",
+                    description="Embeds will show full details (session, timeout, fields).",
+                    color=discord.Color.teal(),
+                    timestamp=datetime.now(timezone.utc),
+                )
+            else:
+                embed = discord.Embed(
+                    title="\U0001f4dd Verbose Mode: OFF",
+                    description="Embeds are compact (minimal info).",
+                    color=discord.Color.dark_grey(),
+                    timestamp=datetime.now(timezone.utc),
+                )
+            embed.set_footer(text="Sage Bot")
+            await interaction.response.send_message(embed=embed)
+            logger.info("Verbose mode toggled: %s", state)
 
         @self.tree.command(name="pause", description="Toggle Pause mode (auto-approve and ignore notifications)")
         async def pause_cmd(interaction: discord.Interaction):
@@ -1344,7 +1377,7 @@ class SageBridge:
                 )
 
                 # Send confirmation to channel
-                if self.channel:
+                if self.channel and self.verbose_mode:
                     embed = discord.Embed(
                         title="\U0001f680 Command Sent to Claude",
                         description=f"```\n{display_message}\n```",
@@ -1409,19 +1442,25 @@ class SageBridge:
                         if output:
                             chunks = self._split_message(output, 1900)
                             for i, chunk in enumerate(chunks):
-                                response_embed = discord.Embed(
-                                    title="\U0001f916 Claude's Response" if i == 0 else "\U0001f916 Response (continued)",
-                                    description=f"```\n{chunk}\n```",
-                                    color=discord.Color.blue(),
-                                    timestamp=datetime.now(timezone.utc),
-                                )
-                                if i == 0:
-                                    response_embed.add_field(
-                                        name="In reply to",
-                                        value=f"```\n{display_message[:100]}\n```",
-                                        inline=False
+                                if self.verbose_mode:
+                                    response_embed = discord.Embed(
+                                        title="\U0001f916 Claude's Response" if i == 0 else "\U0001f916 Response (continued)",
+                                        description=f"```\n{chunk}\n```",
+                                        color=discord.Color.blue(),
+                                        timestamp=datetime.now(timezone.utc),
                                     )
-                                response_embed.set_footer(text="Sage Bot \u2022 Claude Response")
+                                    if i == 0:
+                                        response_embed.add_field(
+                                            name="In reply to",
+                                            value=f"```\n{display_message[:100]}\n```",
+                                            inline=False
+                                        )
+                                    response_embed.set_footer(text="Sage Bot \u2022 Claude Response")
+                                else:
+                                    response_embed = discord.Embed(
+                                        description=f"```\n{chunk}\n```",
+                                        color=discord.Color.blue(),
+                                    )
                                 # Attach Reply button to the last chunk
                                 view = ReplyView(self, session_id, session_cwd) if i == len(chunks) - 1 else None
                                 await self.channel.send(embed=response_embed, view=view)
@@ -2053,18 +2092,25 @@ class SageBridge:
         )
         self.pending[request_id] = req
 
-        embed = discord.Embed(
-            title=f"Approval Required  \u2014  {req.tool_name}",
-            color=discord.Color.orange(),
-            timestamp=datetime.now(timezone.utc),
-        )
-        embed.add_field(name="Session", value=f"`{req.session_id[:12]}`", inline=True)
-        embed.add_field(name="Tool", value=req.tool_name, inline=True)
-        embed.add_field(name="Timeout", value=f"{timeout}s", inline=True)
-
         preview = self._format_input(req.tool_name, req.tool_input)
-        embed.add_field(name="Details", value=preview, inline=False)
-        embed.set_footer(text="Sage Bot \u2022 Claude Code Bridge")
+
+        if self.verbose_mode:
+            embed = discord.Embed(
+                title=f"Approval Required  \u2014  {req.tool_name}",
+                color=discord.Color.orange(),
+                timestamp=datetime.now(timezone.utc),
+            )
+            embed.add_field(name="Session", value=f"`{req.session_id[:12]}`", inline=True)
+            embed.add_field(name="Tool", value=req.tool_name, inline=True)
+            embed.add_field(name="Timeout", value=f"{timeout}s", inline=True)
+            embed.add_field(name="Details", value=preview, inline=False)
+            embed.set_footer(text="Sage Bot \u2022 Claude Code Bridge")
+        else:
+            embed = discord.Embed(
+                title=f"{req.tool_name}",
+                description=preview,
+                color=discord.Color.orange(),
+            )
 
         view = ApprovalView(request_id, self, timeout)
         view.message = await self.channel.send(embed=embed, view=view)
@@ -2163,28 +2209,37 @@ class SageBridge:
         self.pending[request_id] = req
 
         # Build question embed
-        embed = discord.Embed(
-            title="\u2753 Claude is asking a question",
-            color=discord.Color.purple(),
-            timestamp=datetime.now(timezone.utc),
-        )
-        embed.add_field(name="Session", value=f"`{req.session_id[:12]}`", inline=True)
-        embed.add_field(name="Timeout", value=f"{timeout}s", inline=True)
-
-        for i, q in enumerate(questions):
-            q_text = self._redact_sensitive_text(q.get("question", ""))
-            options = q.get("options", [])
-            options_text = "\n".join(
-                f"  \u2022 **{self._redact_sensitive_text(opt.get('label', '?'))}** \u2014 {self._redact_sensitive_text(opt.get('description', ''))}"
-                for opt in options
+        if self.verbose_mode:
+            embed = discord.Embed(
+                title="\u2753 Claude is asking a question",
+                color=discord.Color.purple(),
+                timestamp=datetime.now(timezone.utc),
             )
-            embed.add_field(
-                name=f"{q.get('header', f'Q{i+1}')}: {q_text}",
-                value=options_text or "(no options)",
-                inline=False,
+            embed.add_field(name="Session", value=f"`{req.session_id[:12]}`", inline=True)
+            embed.add_field(name="Timeout", value=f"{timeout}s", inline=True)
+            for i, q in enumerate(questions):
+                q_text = self._redact_sensitive_text(q.get("question", ""))
+                options = q.get("options", [])
+                options_text = "\n".join(
+                    f"  \u2022 **{self._redact_sensitive_text(opt.get('label', '?'))}** \u2014 {self._redact_sensitive_text(opt.get('description', ''))}"
+                    for opt in options
+                )
+                embed.add_field(
+                    name=f"{q.get('header', f'Q{i+1}')}: {q_text}",
+                    value=options_text or "(no options)",
+                    inline=False,
+                )
+            embed.set_footer(text="Sage Bot \u2022 Click an option below")
+        else:
+            # Compact: just show the question text
+            q_parts = []
+            for q in questions:
+                q_parts.append(self._redact_sensitive_text(q.get("question", "")))
+            embed = discord.Embed(
+                title="\u2753 Question",
+                description="\n".join(q_parts),
+                color=discord.Color.purple(),
             )
-
-        embed.set_footer(text="Sage Bot \u2022 Click an option below")
 
         view = QuestionView(request_id, self, questions, timeout)
         view.message = await self.channel.send(embed=embed, view=view)
@@ -2368,30 +2423,35 @@ class SageBridge:
             todos = details.get("todos", [])
             session_id = data.get("session_id", "unknown")
 
-            embed = discord.Embed(
-                title="\u2705 All Tasks Completed!",
-                color=discord.Color.green(),
-                timestamp=datetime.now(timezone.utc),
-            )
-            embed.add_field(
-                name="Session",
-                value=f"`{session_id[:12]}`",
-                inline=True,
-            )
-
-            if todos:
-                lines = []
-                for t in todos[:15]:
-                    lines.append(f"\u2714\ufe0f {t.get('content', 'Task')}")
-                if len(todos) > 15:
-                    lines.append(f"...and {len(todos) - 15} more")
-                embed.add_field(
-                    name="Task List",
-                    value="\n".join(lines),
-                    inline=False,
+            if self.verbose_mode:
+                embed = discord.Embed(
+                    title="\u2705 All Tasks Completed!",
+                    color=discord.Color.green(),
+                    timestamp=datetime.now(timezone.utc),
                 )
-
-            embed.set_footer(text="Sage Bot \u2022 Task Complete")
+                embed.add_field(
+                    name="Session",
+                    value=f"`{session_id[:12]}`",
+                    inline=True,
+                )
+                if todos:
+                    lines = []
+                    for t in todos[:15]:
+                        lines.append(f"\u2714\ufe0f {t.get('content', 'Task')}")
+                    if len(todos) > 15:
+                        lines.append(f"...and {len(todos) - 15} more")
+                    embed.add_field(
+                        name="Task List",
+                        value="\n".join(lines),
+                        inline=False,
+                    )
+                embed.set_footer(text="Sage Bot \u2022 Task Complete")
+            else:
+                task_count = len(todos) if todos else 0
+                embed = discord.Embed(
+                    title=f"\u2705 {task_count} task{'s' if task_count != 1 else ''} completed",
+                    color=discord.Color.green(),
+                )
 
             view = ReplyView(self, session_id, session_cwd=details.get("cwd", ""))
             await self.channel.send(embed=embed, view=view)
