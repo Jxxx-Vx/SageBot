@@ -803,9 +803,10 @@ class SageBridge:
             logger.info("Pause mode toggled: %s", state)
 
         MODEL_CHOICES = [
-            app_commands.Choice(name="Opus 4.6 (Most capable)", value="claude-opus-4-6"),
-            app_commands.Choice(name="Sonnet 4.5 (Fast + capable)", value="claude-sonnet-4-5-20250929"),
-            app_commands.Choice(name="Haiku 4.5 (Fastest)", value="claude-haiku-4-5-20251001"),
+            app_commands.Choice(name="Fable 5 (Most powerful)", value="claude-fable-5"),
+            app_commands.Choice(name="Opus 4.8 (Most capable)", value="claude-opus-4-8"),
+            app_commands.Choice(name="Sonnet 4.6 (Fast + capable)", value="claude-sonnet-4-6"),
+            app_commands.Choice(name="Haiku 4.5 (Fastest)", value="claude-haiku-4-5"),
             app_commands.Choice(name="Default (CLI default)", value="default"),
         ]
 
@@ -1105,17 +1106,36 @@ class SageBridge:
                     return f"{n / 1_000:.1f}K"
                 return str(n)
 
-            # Pricing per million tokens (USD)
+            # Pricing per million tokens (USD). Cache read ~0.1x input, cache write ~1.25x input.
+            # Keyed by model alias; raw/date-suffixed IDs are normalized via _canon() below.
             pricing = {
-                "claude-opus-4-6": {"input": 15, "output": 75, "cache_read": 1.5, "cache_write": 18.75},
-                "claude-sonnet-4-5-20250929": {"input": 3, "output": 15, "cache_read": 0.30, "cache_write": 3.75},
-                "claude-haiku-4-5-20251001": {"input": 0.25, "output": 1.25, "cache_read": 0.025, "cache_write": 0.30},
+                "claude-fable-5":    {"input": 10, "output": 50, "cache_read": 1.0,  "cache_write": 12.5},
+                "claude-opus-4-8":   {"input": 5,  "output": 25, "cache_read": 0.5,  "cache_write": 6.25},
+                "claude-opus-4-7":   {"input": 5,  "output": 25, "cache_read": 0.5,  "cache_write": 6.25},
+                "claude-opus-4-6":   {"input": 5,  "output": 25, "cache_read": 0.5,  "cache_write": 6.25},
+                "claude-opus-4-5":   {"input": 5,  "output": 25, "cache_read": 0.5,  "cache_write": 6.25},
+                "claude-sonnet-4-6": {"input": 3,  "output": 15, "cache_read": 0.30, "cache_write": 3.75},
+                "claude-sonnet-4-5": {"input": 3,  "output": 15, "cache_read": 0.30, "cache_write": 3.75},
+                "claude-haiku-4-5":  {"input": 1,  "output": 5,  "cache_read": 0.10, "cache_write": 1.25},
             }
             model_names = {
-                "claude-opus-4-6": "Opus 4.6",
-                "claude-sonnet-4-5-20250929": "Sonnet 4.5",
-                "claude-haiku-4-5-20251001": "Haiku 4.5",
+                "claude-fable-5":    "Fable 5",
+                "claude-opus-4-8":   "Opus 4.8",
+                "claude-opus-4-7":   "Opus 4.7",
+                "claude-opus-4-6":   "Opus 4.6",
+                "claude-opus-4-5":   "Opus 4.5",
+                "claude-sonnet-4-6": "Sonnet 4.6",
+                "claude-sonnet-4-5": "Sonnet 4.5",
+                "claude-haiku-4-5":  "Haiku 4.5",
             }
+
+            def _canon(model_id: str) -> str:
+                """Normalize a raw model id (possibly date-suffixed) to a known pricing key."""
+                if model_id:
+                    for key in pricing:
+                        if model_id.startswith(key):
+                            return key
+                return model_id
 
             today = datetime.now().strftime("%Y-%m-%d")
             embed = discord.Embed(
@@ -1139,8 +1159,8 @@ class SageBridge:
             # Per-model breakdown with cost
             total_cost = 0.0
             for model_id, usage in sorted(data["model_usage"].items()):
-                name = model_names.get(model_id, model_id)
-                rates = pricing.get(model_id, {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0})
+                name = model_names.get(_canon(model_id), model_id)
+                rates = pricing.get(_canon(model_id), {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0})
                 cost = (
                     usage["input"] * rates["input"]
                     + usage["output"] * rates["output"]
@@ -1177,7 +1197,7 @@ class SageBridge:
                 today_cache_c = sum(u["cache_create"] for u in today_models.values())
                 today_cost = 0.0
                 for m, u in today_models.items():
-                    r = pricing.get(m, {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0})
+                    r = pricing.get(_canon(m), {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0})
                     today_cost += (u["input"] * r["input"] + u["output"] * r["output"]
                                    + u["cache_read"] * r["cache_read"] + u["cache_create"] * r["cache_write"]) / 1_000_000
                 embed.add_field(
@@ -1200,7 +1220,7 @@ class SageBridge:
                 for day in recent_days:
                     day_cost = 0.0
                     for m, u in data["daily_usage"][day].items():
-                        r = pricing.get(m, {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0})
+                        r = pricing.get(_canon(m), {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0})
                         day_cost += (u["input"] * r["input"] + u["output"] * r["output"]
                                      + u["cache_read"] * r["cache_read"] + u["cache_create"] * r["cache_write"]) / 1_000_000
                     daily_costs.append(f"`{day[-5:]}` ${day_cost:.2f}")
@@ -1283,16 +1303,41 @@ class SageBridge:
                 command_file = Config.ROOT_DIR / "command.txt"
                 command_file.write_text(message, encoding="utf-8")
 
-                def project_dir_to_path(dir_name: str) -> str:
+                def project_dir_to_path(dir_name: str) -> str | None:
                     """Convert project dir name back to filesystem path.
-                    e.g. 'c--Users-ABC-Desktop-Remote' -> 'c:\\Users\\ABC\\Desktop\\Remote'
+                    e.g. 'c--Users-John-Desktop-Remote' -> 'c:\\Users\\John\\Desktop\\Remote'
+
+                    Tries both backslash (path separator) and hyphen (literal) for
+                    each hyphen position, using recursive backtracking to find a
+                    path that actually exists on disk. Returns None if no valid
+                    path can be resolved.
                     """
                     parts = dir_name.split("--", 1)
-                    if len(parts) == 2:
-                        drive = parts[0]
-                        rest = parts[1].replace("-", "\\")
-                        return f"{drive}:\\{rest}"
-                    return dir_name.replace("-", "\\")
+                    if len(parts) != 2:
+                        return None
+                    drive = parts[0]
+                    segments = parts[1].split("-")
+                    if not segments:
+                        return None
+
+                    root = f"{drive}:\\"
+
+                    def resolve(idx: int, current: str) -> str | None:
+                        if idx == len(segments):
+                            return current if Path(current).is_dir() else None
+                        seg = segments[idx]
+                        # Try backslash (path separator) first
+                        as_sep = current + "\\" + seg if current != root else current + seg
+                        result = resolve(idx + 1, as_sep)
+                        if result:
+                            return result
+                        # Try hyphen (literal part of folder name)
+                        if idx > 0:  # First segment always starts the path
+                            as_hyphen = current + "-" + seg
+                            return resolve(idx + 1, as_hyphen)
+                        return None
+
+                    return resolve(0, root)
 
                 def find_session_project(sid: str) -> str | None:
                     """Find the actual project path for a given session ID."""
@@ -1340,8 +1385,10 @@ class SageBridge:
                                     all_sessions.append((f, project_dir.name))
                         if all_sessions:
                             latest_file, latest_proj = max(all_sessions, key=lambda x: x[0].stat().st_mtime)
-                            session_id = latest_file.stem
-                            session_cwd = project_dir_to_path(latest_proj)
+                            resolved_cwd = project_dir_to_path(latest_proj)
+                            if resolved_cwd:
+                                session_id = latest_file.stem
+                                session_cwd = resolved_cwd
                 elif session_id:
                     # Look up which project this session belongs to
                     found_path = find_session_project(session_id)
