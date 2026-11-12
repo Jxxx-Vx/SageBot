@@ -54,3 +54,5 @@ desktop.ini
 # Project Specific
 nul
 stats-cache.json
+# Per-machine bot settings (startup mode, output style)
+sage_state.json

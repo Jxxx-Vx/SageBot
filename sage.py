@@ -800,14 +800,16 @@ class ReplyModal(discord.ui.Modal, title="Reply to Claude"):
                 if not destination:
                     return
 
-                overflow = output[stream.rendered_chars:].strip()
-                if overflow:
+                # Post the answer as NEW message(s) at the bottom of the channel,
+                # so it never requires scrolling back to an edited message.
+                answer = output[stream.rendered_chars:].strip()
+                if answer:
                     # Markdown, matching the live embed above (not a code fence).
-                    chunks = bridge._split_message(overflow, 3800)
+                    chunks = bridge._split_message(answer, 3800)
                     for i, chunk in enumerate(chunks):
                         resp_embed = discord.Embed(
                             title=(
-                                "\U0001f916 Response (continued)"
+                                "\U0001f916 Claude"
                                 if i == 0 else None
                             ),
                             description=chunk,
@@ -815,7 +817,7 @@ class ReplyModal(discord.ui.Modal, title="Reply to Claude"):
                         )
                         if len(chunks) > 1:
                             resp_embed.set_footer(
-                                text=f"Sage • part {i + 2} of {len(chunks) + 1}"
+                                text=f"Sage • part {i + 1} of {len(chunks)}"
                             )
                         view = ReplyView(bridge, session_id, cwd) if i == len(chunks) - 1 else None
                         await destination.send(embed=resp_embed, view=view)
@@ -930,6 +932,9 @@ class StreamRenderer:
         self._last_payload = ""
         self._started = time.time()
         self._closed = False
+        # Snapshot the style at start so a mid-run toggle can't split one
+        # response between the two layouts.
+        self.post_as_new = getattr(bridge, "output_mode", "new") == "new"
 
     @property
     def final_text(self) -> str:
@@ -964,7 +969,7 @@ class StreamRenderer:
         line = f"{marker} **{tool_name}**" + (f" `{detail}`" if detail else "")
         self.tool_lines.append(line)
 
-    def _build_embed(self) -> discord.Embed:
+    def _build_embed(self, summary_only: bool = False) -> discord.Embed:
         elapsed = int(time.time() - self._started)
 
         body_parts: list[str] = []
@@ -975,7 +980,9 @@ class StreamRenderer:
                 body_parts.append(f"*... {hidden} earlier step{'s' if hidden != 1 else ''}*")
             body_parts.extend(recent)
 
-        text = self.bridge._redact_sensitive_text(self.final_text)
+        # summary_only: the answer is posted as its own message below, so the
+        # live embed keeps just the steps it took.
+        text = "" if summary_only else self.bridge._redact_sensitive_text(self.final_text)
         if text:
             if body_parts:
                 body_parts.append("")
@@ -983,13 +990,20 @@ class StreamRenderer:
 
         body = "\n".join(body_parts).strip()
         if not body:
-            body = "*Working...*"
+            body = "*Done — see the reply below.*" if summary_only else "*Working...*"
+        if summary_only:
+            # Nothing of the answer was rendered here, so the whole reply goes
+            # in the new message.
+            self.rendered_chars = 0
+            body = body[: self.MAX_DESC]
 
         # How much of `text` fits after the tool-call lines. Measured against
         # the UNTRUNCATED body, since the prefix length is what squeezes the
         # reply - computing it from the truncated body gives a bogus offset and
         # silently drops the middle of long replies.
-        if len(body) > self.MAX_DESC:
+        if summary_only:
+            pass  # rendered_chars already set to 0 above; nothing to truncate
+        elif len(body) > self.MAX_DESC:
             continued_note = "\n*... (continued below)*"
             keep = self.MAX_DESC - len(continued_note)
             prefix_len = len(body) - len(text) if text else len(body)
@@ -1046,7 +1060,12 @@ class StreamRenderer:
             logger.warning("Stream edit failed: %s", exc)
 
     async def finish(self, error: str = "", cost: float | None = None):
-        """Final edit, with the Reply/Stop buttons attached."""
+        """Close out the live embed.
+
+        The live message only ever shows progress. The answer itself is posted
+        as a NEW message by the caller, so it lands at the bottom of the
+        channel instead of in an edited message you'd have to scroll back to.
+        """
         self._closed = True
         if cost is not None:
             self.cost_usd = cost
@@ -1057,8 +1076,14 @@ class StreamRenderer:
         if not self.message:
             return
         try:
-            view = ReplyView(self.bridge, self.session_id, self.session_cwd)
-            await self.message.edit(embed=self._build_embed(), view=view)
+            if self.post_as_new:
+                # Collapse to a progress summary - the answer and the buttons
+                # go on a new message at the bottom of the channel.
+                await self.message.edit(embed=self._build_embed(summary_only=True))
+            else:
+                # Keep everything in the one live message, buttons included.
+                view = ReplyView(self.bridge, self.session_id, self.session_cwd)
+                await self.message.edit(embed=self._build_embed(), view=view)
         except Exception as exc:
             logger.warning("Stream finish failed: %s", exc)
 
@@ -1073,14 +1098,24 @@ class SageBridge:
         self.pending: dict[str, ApprovalRequest] = {}
         self.history: deque[HistoryEntry] = deque(maxlen=50)
         self.notification_log: deque[dict] = deque(maxlen=100)
-        self.ace_mode = False  # Ace mode: only prompt when genuinely stuck
-        self.thanos_mode = False  # Thanos mode: approve everything without prompting
-        self.paused = True     # Pause mode: starts paused by default, use /pause to resume
+        # Startup mode comes from the saved default (see /default-mode).
+        # Falls back to "paused" so an unattended restart stays safe.
+        startup = self._load_default_mode()
+        self.ace_mode = startup == "ace"
+        self.thanos_mode = startup == "thanos"
+        self.paused = startup == "paused"
+        self.startup_mode = startup
+        # "live" = edit one message in place; "new" = post the answer below,
+        # so you never scroll back. Toggle with /output-mode.
+        self.output_mode = self._load_output_mode()
         self.verbose_mode = False  # Verbose mode: show full embeds (compact by default)
         # Session threads: keep one run's approvals together. Disabled
         # automatically if the channel doesn't permit thread creation.
         self.use_threads = os.getenv("SAGE_USE_THREADS", "1") != "0"
         self._session_threads: dict[str, discord.Thread] = {}
+        # Reverse map: thread id -> session id, so /send inside a thread can
+        # target that thread's session instead of the most recent one.
+        self._thread_sessions: dict[int, str] = {}
         # One lock per session so concurrent approvals can't each create a thread.
         self._thread_locks: dict[str, asyncio.Lock] = {}
         self.start_time = time.time()
@@ -1163,6 +1198,8 @@ class SageBridge:
                     "`/thanos` - Toggle Thanos mode (approve everything)\n"
                     "`/verbose` - Toggle verbose embeds (compact by default)\n"
                     "`/pause` - Toggle pause mode (disable all commands)\n"
+                    "`/default-mode` - Set which mode the bot starts in\n"
+                    "`/output-mode` - New message vs live-edit replies\n"
                     "`/model` - Set Claude model (Opus/Sonnet/Haiku)"
                 ),
                 inline=False
@@ -1301,6 +1338,126 @@ class SageBridge:
             embed.set_footer(text="Sage Bot")
             await interaction.response.send_message(embed=embed)
             logger.info("Thanos mode toggled: %s", state)
+
+        MODE_CHOICES = [
+            app_commands.Choice(name="Normal - prompt for everything", value="normal"),
+            app_commands.Choice(name="Ace - auto-approve safe tools", value="ace"),
+            app_commands.Choice(name="Thanos - approve everything", value="thanos"),
+            app_commands.Choice(name="Paused - bridge off (safest)", value="paused"),
+        ]
+
+        @self.tree.command(
+            name="default-mode",
+            description="Set which mode the bot starts in after a restart",
+        )
+        @app_commands.describe(
+            mode="Mode to use on startup",
+            apply_now="Also switch to this mode right now? (Default: Yes)",
+        )
+        @app_commands.choices(mode=MODE_CHOICES)
+        @app_commands.check(pause_check)
+        async def default_mode_cmd(
+            interaction: discord.Interaction,
+            mode: app_commands.Choice[str],
+            apply_now: bool = True,
+        ):
+            ok, detail = self.save_default_mode(mode.value)
+            if not ok:
+                await interaction.response.send_message(
+                    f"Could not save the default mode: {detail}"
+                )
+                return
+
+            if apply_now:
+                self.ace_mode = mode.value == "ace"
+                self.thanos_mode = mode.value == "thanos"
+                self.paused = mode.value == "paused"
+
+            colour = {
+                "normal": discord.Color.blurple(),
+                "ace": discord.Color.green(),
+                "thanos": discord.Color.red(),
+                "paused": discord.Color.dark_grey(),
+            }[mode.value]
+
+            embed = discord.Embed(
+                title=f"Default mode set: {mode.name.split(' - ')[0]}",
+                description=(
+                    f"The bot will start in **{mode.value}** mode after every restart.\n"
+                    + (
+                        f"Switched to **{mode.value}** now."
+                        if apply_now
+                        else "Current mode left unchanged."
+                    )
+                ),
+                color=colour,
+                timestamp=datetime.now(timezone.utc),
+            )
+            embed.add_field(
+                name="Current",
+                value=self._current_mode_name(),
+                inline=True,
+            )
+            embed.add_field(name="On restart", value=mode.value, inline=True)
+            embed.set_footer(text="Sage • saved to sage_state.json")
+            await interaction.response.send_message(embed=embed)
+            logger.info(
+                "Default mode set to %s by %s (apply_now=%s)",
+                mode.value,
+                interaction.user,
+                apply_now,
+            )
+
+        OUTPUT_CHOICES = [
+            app_commands.Choice(
+                name="New message - answer posts below (no scrolling)", value="new"
+            ),
+            app_commands.Choice(
+                name="Live edit - one message updates in place", value="live"
+            ),
+        ]
+
+        @self.tree.command(
+            name="output-mode",
+            description="Choose whether answers post as a new message or edit one in place",
+        )
+        @app_commands.describe(mode="How Claude's replies are delivered")
+        @app_commands.choices(mode=OUTPUT_CHOICES)
+        @app_commands.check(pause_check)
+        async def output_mode_cmd(
+            interaction: discord.Interaction, mode: app_commands.Choice[str]
+        ):
+            ok, detail = self.save_output_mode(mode.value)
+            if not ok:
+                await interaction.response.send_message(
+                    f"Could not save output mode: {detail}"
+                )
+                return
+
+            if mode.value == "new":
+                desc = (
+                    "The live embed shows the steps as Claude works, then the "
+                    "answer arrives as a **new message at the bottom**.\n\n"
+                    "Best on mobile - you never scroll back to a message that "
+                    "changed above you."
+                )
+            else:
+                desc = (
+                    "A **single message updates in place** while Claude works, "
+                    "ending with the full answer and the Reply button.\n\n"
+                    "Keeps the channel tidy, but the message can end up above "
+                    "newer ones."
+                )
+
+            embed = discord.Embed(
+                title=f"Output mode: {mode.name.split(' - ')[0]}",
+                description=desc,
+                color=discord.Color.blurple(),
+                timestamp=datetime.now(timezone.utc),
+            )
+            embed.set_footer(text="Sage • saved, applies to the next run")
+            await interaction.response.send_message(embed=embed)
+            logger.info("Output mode set to %s by %s", mode.value, interaction.user)
 
         @self.tree.command(name="verbose", description="Toggle Verbose mode (detailed embeds)")
         @app_commands.check(pause_check)
@@ -1919,8 +2076,21 @@ class SageBridge:
                 # 3. Most recently modified session file across all projects
                 session_cwd = str(Config.ROOT_DIR)  # default
                 if not new and not session_id:
+                    # Priority 0: the thread this command was typed in. Running
+                    # /send inside a session's thread targets that session,
+                    # which is unambiguous and beats any recency heuristic.
+                    thread_session = self.session_for_channel(interaction.channel)
+                    if thread_session:
+                        found = find_session_project(thread_session)
+                        if found:
+                            session_id = thread_session
+                            session_cwd = found
+                            logger.info(
+                                "/send in thread -> session %s", thread_session[:8]
+                            )
+
                     # Priority 1: last /send session
-                    if self.last_send_session:
+                    if not session_id and self.last_send_session:
                         candidate = self.last_send_session
                         found = find_session_project(candidate)
                         if found:
@@ -2095,16 +2265,18 @@ class SageBridge:
                         # The live embed already showed the response up to its
                         # size limit; only send what didn't fit, so the channel
                         # isn't a duplicate wall of text.
-                        overflow = output[stream.rendered_chars:].strip()
-                        if overflow:
+                        # Post the answer as NEW message(s) at the bottom of the channel,
+                        # so it never requires scrolling back to an edited message.
+                        answer = output[stream.rendered_chars:].strip()
+                        if answer:
                             # Markdown, not a code fence: the live embed above
                             # renders markdown, so fencing here would make the
                             # continuation look like a different kind of content.
-                            chunks = self._split_message(overflow, 3800)
+                            chunks = self._split_message(answer, 3800)
                             for i, chunk in enumerate(chunks):
                                 response_embed = discord.Embed(
                                     title=(
-                                        "\U0001f916 Response (continued)"
+                                        "\U0001f916 Claude"
                                         if i == 0 else None
                                     ),
                                     description=chunk,
@@ -2112,7 +2284,7 @@ class SageBridge:
                                 )
                                 if len(chunks) > 1:
                                     response_embed.set_footer(
-                                        text=f"Sage • part {i + 2} of {len(chunks) + 1}"
+                                        text=f"Sage • part {i + 1} of {len(chunks)}"
                                     )
                                 view = ReplyView(self, session_id, session_cwd) if i == len(chunks) - 1 else None
                                 await destination.send(embed=response_embed, view=view)
@@ -2848,13 +3020,16 @@ class SageBridge:
         embed.add_field(name="Session", value=f"`{req.session_id[:12]}`", inline=True)
         embed.add_field(name="Timeout", value=f"{timeout}s", inline=True)
         embed.set_footer(text="Sage Bot \u2022 Remote Plan Approval")
-        await self.channel.send(embed=embed)
+
+        # Keep the whole plan review in this session's thread.
+        destination = await self._approval_destination(req.session_id) or self.channel
+        await destination.send(embed=embed)
 
         # Step 2: Send full plan content as chunked messages
         chunks = self._split_message(plan_content, 1900)
         for i, chunk in enumerate(chunks):
             prefix = f"**Plan ({i+1}/{len(chunks)}):**\n" if len(chunks) > 1 else ""
-            await self.channel.send(f"{prefix}```md\n{chunk}\n```")
+            await destination.send(f"{prefix}```md\n{chunk}\n```")
 
         # Step 3: Send approval buttons with summary
         summary_lines = plan_content.split("\n")[:5]  # First 5 lines as summary
@@ -2871,7 +3046,11 @@ class SageBridge:
         approval_embed.set_footer(text="Sage Bot \u2022 Click a button below")
 
         view = ApprovalView(request_id, self, timeout)
-        view.message = await self.channel.send(embed=approval_embed, view=view)
+        view.message = await self._send_approval(destination, approval_embed, view, req)
+        if view.message is None:
+            self.pending.pop(request_id, None)
+            logger.error("Plan approval %s could not be delivered", request_id)
+            return {"decision": "ask", "reason": "Sage could not reach Discord."}
 
         try:
             decision = await asyncio.wait_for(req.future, timeout=timeout)
@@ -2883,6 +3062,61 @@ class SageBridge:
 
         logger.info("Plan approval %s returning decision: %s", request_id, decision)
         return {"decision": decision}
+
+    # Numbered markers so each listed option lines up with its button.
+    _NUM = ("1️⃣", "2️⃣", "3️⃣", "4️⃣",
+            "5️⃣", "6️⃣", "7️⃣", "8️⃣")
+
+    def _build_question_embed(
+        self, questions: list[dict], session_id: str, timeout: int
+    ) -> discord.Embed:
+        """Render AskUserQuestion the way the editor does: the question, then
+        every option with its description, so the buttons aren't bare labels.
+        """
+        multi_anywhere = any(q.get("multiSelect") for q in questions)
+
+        embed = discord.Embed(color=discord.Color.purple())
+
+        if len(questions) == 1:
+            q = questions[0]
+            q_text = self._redact_sensitive_text(q.get("question", "")) or "Question"
+            # Question goes in the title so it reads as the headline.
+            embed.title = f"❓ {q_text}"[:256]
+            embed.description = self._format_options(q)
+        else:
+            embed.title = "❓ Claude is asking"
+            for i, q in enumerate(questions):
+                header = q.get("header") or f"Q{i + 1}"
+                q_text = self._redact_sensitive_text(q.get("question", ""))
+                tag = " *(pick one or more)*" if q.get("multiSelect") else ""
+                embed.add_field(
+                    name=f"{header}"[:256],
+                    value=(f"**{q_text}**{tag}\n{self._format_options(q)}")[:1024],
+                    inline=False,
+                )
+
+        hint = (
+            "Tap to select • tap again to deselect • then **Submit**"
+            if multi_anywhere
+            else "Tap an option to answer"
+        )
+        embed.set_footer(text=f"Sage • {hint} • {timeout}s")
+        return embed
+
+    def _format_options(self, question: dict) -> str:
+        """One line per option: numbered marker, bold label, description."""
+        lines = []
+        for idx, opt in enumerate(question.get("options", [])):
+            label = self._redact_sensitive_text(opt.get("label", "?"))
+            desc = self._redact_sensitive_text(opt.get("description", ""))
+            marker = self._NUM[idx] if idx < len(self._NUM) else "•"
+            if desc:
+                lines.append(f"{marker} **{label}**\n {desc}")
+            else:
+                lines.append(f"{marker} **{label}**")
+        if not lines:
+            return "*(no options)*"
+        return "\n\n".join(lines)[:4000]
 
     async def _handle_question(self, data: dict) -> dict:
         """Show AskUserQuestion on Discord with option buttons."""
@@ -2904,41 +3138,15 @@ class SageBridge:
         )
         self.pending[request_id] = req
 
-        # Build question embed
-        if self.verbose_mode:
-            embed = discord.Embed(
-                title="\u2753 Claude is asking a question",
-                color=discord.Color.purple(),
-                timestamp=datetime.now(timezone.utc),
-            )
-            embed.add_field(name="Session", value=f"`{req.session_id[:12]}`", inline=True)
-            embed.add_field(name="Timeout", value=f"{timeout}s", inline=True)
-            for i, q in enumerate(questions):
-                q_text = self._redact_sensitive_text(q.get("question", ""))
-                options = q.get("options", [])
-                options_text = "\n".join(
-                    f"  \u2022 **{self._redact_sensitive_text(opt.get('label', '?'))}** \u2014 {self._redact_sensitive_text(opt.get('description', ''))}"
-                    for opt in options
-                )
-                embed.add_field(
-                    name=f"{q.get('header', f'Q{i+1}')}: {q_text}",
-                    value=options_text or "(no options)",
-                    inline=False,
-                )
-            embed.set_footer(text="Sage Bot \u2022 Click an option below")
-        else:
-            # Compact: just show the question text
-            q_parts = []
-            for q in questions:
-                q_parts.append(self._redact_sensitive_text(q.get("question", "")))
-            embed = discord.Embed(
-                title="\u2753 Question",
-                description="\n".join(q_parts),
-                color=discord.Color.purple(),
-            )
+        embed = self._build_question_embed(questions, req.session_id, timeout)
 
         view = QuestionView(request_id, self, questions, timeout)
-        view.message = await self.channel.send(embed=embed, view=view)
+        destination = await self._approval_destination(req.session_id)
+        view.message = await self._send_approval(destination, embed, view, req)
+        if view.message is None:
+            self.pending.pop(request_id, None)
+            logger.error("Question %s could not be delivered to Discord", request_id)
+            return {"decision": "ask", "reason": "Sage could not reach Discord."}
 
         try:
             result = await asyncio.wait_for(req.future, timeout=timeout)
@@ -3457,6 +3665,132 @@ class SageBridge:
         name = " ".join(name.split())[:100].strip()
         return name or f"session {short_id}"
 
+    def _remember_thread(self, session_id: str, thread) -> None:
+        """Cache both directions of the session <-> thread mapping."""
+        self._session_threads[session_id] = thread
+        try:
+            self._thread_sessions[thread.id] = session_id
+        except Exception:
+            pass
+
+    def session_for_channel(self, channel) -> str | None:
+        """Session id for a Discord channel, when it is a session thread.
+
+        Lets `/send` inside a thread target that thread's session. Returns None
+        for the main channel (or an unrecognised thread), so the caller falls
+        back to its normal most-recent-session behaviour.
+        """
+        channel_id = getattr(channel, "id", None)
+        if channel_id is None:
+            return None
+
+        # Only threads carry a parent; the main channel never maps to a session.
+        if getattr(channel, "parent_id", None) is None:
+            return None
+
+        cached = self._thread_sessions.get(channel_id)
+        if cached:
+            return cached
+
+        # The bot may have restarted since the thread was made. Rebuild the
+        # mapping by matching the thread name against recent sessions.
+        name = getattr(channel, "name", "")
+        if not name:
+            return None
+        try:
+            projects_dir = Config.CLAUDE_DIR / "projects"
+            if not projects_dir.exists():
+                return None
+            files = sorted(
+                projects_dir.glob("*/*.jsonl"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )[:60]
+            for session_file in files:
+                sid = session_file.stem
+                if self._build_thread_name(sid) == name:
+                    self._thread_sessions[channel_id] = sid
+                    self._session_threads[sid] = channel
+                    logger.info(
+                        "Matched thread %r -> session %s", name, sid[:8]
+                    )
+                    return sid
+        except Exception as exc:
+            logger.warning("Could not match thread %r to a session: %s", name, exc)
+        return None
+
+    # ---- Startup mode persistence ----------------------------------------
+
+    VALID_MODES = ("normal", "ace", "thanos", "paused")
+
+    def _current_mode_name(self) -> str:
+        if self.paused:
+            return "paused"
+        if self.thanos_mode:
+            return "thanos"
+        if self.ace_mode:
+            return "ace"
+        return "normal"
+
+    @staticmethod
+    def _state_path() -> Path:
+        return Config.ROOT_DIR / "sage_state.json"
+
+    def _load_default_mode(self) -> str:
+        """Read the saved startup mode. Defaults to 'paused' when unset."""
+        mode = self._read_state().get("default_mode")
+        return mode if mode in self.VALID_MODES else "paused"
+
+    def _read_state(self) -> dict:
+        """Load sage_state.json, tolerating a missing or corrupt file."""
+        try:
+            path = self._state_path()
+            if path.exists():
+                data = json.loads(path.read_text(encoding="utf-8") or "{}")
+                if isinstance(data, dict):
+                    return data
+        except Exception as exc:
+            logger.warning("Could not read %s: %s", self._state_path().name, exc)
+        return {}
+
+    def _save_state(self, key: str, value) -> tuple[bool, str]:
+        """Persist one key, preserving everything else already in the file."""
+        try:
+            path = self._state_path()
+            data = self._read_state()
+            data[key] = value
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+            logger.info("Saved %s=%s", key, value)
+            return True, str(path)
+        except Exception as exc:
+            logger.exception("Could not save %s", key)
+            return False, str(exc)
+
+    def save_default_mode(self, mode: str) -> tuple[bool, str]:
+        """Persist the startup mode."""
+        if mode not in self.VALID_MODES:
+            return False, f"unknown mode {mode!r}"
+        return self._save_state("default_mode", mode)
+
+    # ---- Output style (edit one message vs post new ones) -----------------
+
+    VALID_OUTPUT_MODES = ("live", "new")
+
+    def _load_output_mode(self) -> str:
+        """'live' edits one message in place; 'new' posts the answer below."""
+        mode = self._read_state().get("output_mode")
+        return mode if mode in self.VALID_OUTPUT_MODES else "new"
+
+    def save_output_mode(self, mode: str) -> tuple[bool, str]:
+        if mode not in self.VALID_OUTPUT_MODES:
+            return False, f"unknown output mode {mode!r}"
+        ok, detail = self._save_state("output_mode", mode)
+        if ok:
+            self.output_mode = mode
+        return ok, detail
+
     async def _send_approval(self, destination, embed, view, req):
         """Send an approval embed, falling back to the main channel.
 
@@ -3529,7 +3863,7 @@ class SageBridge:
         try:
             for thread in getattr(self.channel, "threads", []):
                 if thread.name == thread_name and not thread.archived:
-                    self._session_threads[session_id] = thread
+                    self._remember_thread(session_id, thread)
                     logger.info("Reusing existing thread %r", thread_name)
                     return thread
         except Exception:
@@ -3541,7 +3875,7 @@ class SageBridge:
                 type=discord.ChannelType.public_thread,
                 auto_archive_duration=1440,  # 24h
             )
-            self._session_threads[session_id] = thread
+            self._remember_thread(session_id, thread)
             logger.info(
                 "Created thread %r for session %s", thread_name, session_id[:8]
             )
