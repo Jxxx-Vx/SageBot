@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import sys
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 # Import Config from parent directory
@@ -11,11 +12,42 @@ from config import Config
 
 Config.LOG_DIR.mkdir(parents=True, exist_ok=True)
 
-logging.basicConfig(
-    filename=str(Config.LOG_DIR / "hooks.log"),
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
+# Rotating handler: hooks.log reached 65 MB unbounded before this. Every tool
+# call appends here, so it grows far faster than bot.log.
+#
+# delay=True so the file is only opened when something is actually logged -
+# hooks run as short-lived processes many times per session.
+class _SafeRotatingFileHandler(RotatingFileHandler):
+    """Tolerates Windows file locks during rollover.
+
+    Hooks run as many short-lived processes, so two can attempt a rollover at
+    the same moment. Without this, one of them raises WinError 32 and the hook
+    exits non-zero - which Claude Code surfaces as a hook error.
+    """
+
+    def doRollover(self):
+        try:
+            super().doRollover()
+        except (PermissionError, OSError):
+            if self.stream is None:
+                try:
+                    self.stream = self._open()
+                except Exception:
+                    pass
+
+
+_hook_handler = _SafeRotatingFileHandler(
+    str(Config.LOG_DIR / "hooks.log"),
+    maxBytes=Config.LOG_MAX_BYTES,
+    backupCount=Config.LOG_BACKUP_COUNT,
+    encoding="utf-8",
+    delay=True,
 )
+_hook_handler.setFormatter(
+    logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+)
+
+logging.basicConfig(level=logging.INFO, handlers=[_hook_handler])
 
 logger = logging.getLogger("sage.hooks")
 

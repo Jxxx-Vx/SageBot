@@ -28,6 +28,8 @@ Slash commands:
 import asyncio
 import json
 import logging
+import sys
+from logging.handlers import RotatingFileHandler
 import os
 import re
 import shutil
@@ -51,11 +53,41 @@ from config import Config
 LOG_DIR = Config.LOG_DIR
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
-logging.basicConfig(
-    filename=str(LOG_DIR / "bot.log"),
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+# Rotating file handler: bot.log grew to 17 MB unbounded before this.
+# 5 MB x 3 backups caps the bot's log footprint at ~20 MB.
+class _SafeRotatingFileHandler(RotatingFileHandler):
+    """RotatingFileHandler that tolerates Windows file locks.
+
+    On Windows a rollover fails with WinError 32 if another process (a second
+    bot instance, a tail, an editor) holds the log open. The stdlib handler
+    raises and the log record is lost; here we keep writing to the current
+    file and retry the rollover on the next record instead.
+    """
+
+    def doRollover(self):
+        try:
+            super().doRollover()
+        except (PermissionError, OSError) as exc:
+            # Reopen the base file so logging continues uninterrupted.
+            if self.stream is None:
+                try:
+                    self.stream = self._open()
+                except Exception:
+                    pass
+            sys.stderr.write(f"[sage] log rotation deferred: {exc}\n")
+
+
+_file_handler = _SafeRotatingFileHandler(
+    str(LOG_DIR / "bot.log"),
+    maxBytes=Config.LOG_MAX_BYTES,
+    backupCount=Config.LOG_BACKUP_COUNT,
+    encoding="utf-8",
 )
+_file_handler.setFormatter(
+    logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+)
+
+logging.basicConfig(level=logging.INFO, handlers=[_file_handler])
 logger = logging.getLogger("sage.bot")
 
 # Also log to console when running interactively
@@ -96,20 +128,204 @@ class HistoryEntry:
 
 
 # ---------------------------------------------------------------------------
+# Risk classification (drives embed colour so you can triage from the
+# notification preview without opening Discord)
+# ---------------------------------------------------------------------------
+
+RISK_READ = "read"
+RISK_WRITE = "write"
+RISK_DANGER = "danger"
+
+# Commands that mutate state outside the working tree, destroy data, or reach
+# the network in a way that is hard to undo.
+_DANGEROUS_BASH = (
+    r"\brm\s+-[a-zA-Z]*[rf]",      # rm -rf / rm -f
+    r"\brmdir\b",
+    r"\bdel\s+/[a-zA-Z]",           # Windows del /q /s
+    r"\bgit\s+push\b",
+    r"\bgit\s+reset\s+--hard\b",
+    r"\bgit\s+clean\b",
+    r"\bgit\s+checkout\s+--\b",
+    r"\bdd\s+if=",
+    r"\bmkfs\b",
+    r"\bchmod\s+-R\b",
+    r"\bchown\s+-R\b",
+    r"\bcurl\b.*\|\s*(ba)?sh",      # curl ... | sh
+    r"\bwget\b.*\|\s*(ba)?sh",
+    r"\bnpm\s+publish\b",
+    r"\bpip\s+install\b",
+    r"\bshutdown\b",
+    r"\breboot\b",
+    r"\bkill\s+-9\b",
+    r"\btaskkill\b",
+    r"\bformat\b",
+    r"\bdrop\s+(table|database)\b",
+    r">\s*/dev/sd",
+)
+
+_DANGEROUS_BASH_RE = re.compile("|".join(_DANGEROUS_BASH), re.IGNORECASE)
+
+# Read-only tools and read-only shell verbs.
+_READONLY_TOOLS = {"Read", "Grep", "Glob", "WebSearch", "WebFetch", "NotebookRead"}
+_WRITE_TOOLS = {"Write", "Edit", "NotebookEdit", "MultiEdit"}
+
+_READONLY_BASH_PREFIXES = (
+    "ls", "dir", "cat", "head", "tail", "grep", "rg", "find", "which", "where",
+    "echo", "pwd", "whoami", "date", "wc", "sort", "uniq", "diff", "stat",
+    "tree", "du", "df", "ps", "env", "printenv", "type", "file", "sed -n",
+    "git status", "git log", "git diff", "git show", "git branch", "git remote",
+    "curl -s", "python --version", "node --version", "npm ls", "pip list",
+)
+
+
+def classify_risk(tool_name: str, tool_input: dict) -> str:
+    """Return RISK_READ / RISK_WRITE / RISK_DANGER for a tool call.
+
+    Used for embed colour only - it never changes whether approval is required.
+    Unknown tools default to RISK_WRITE (amber) rather than green, so an
+    unrecognised tool is never visually downplayed.
+    """
+    if tool_name in _READONLY_TOOLS:
+        return RISK_READ
+    if tool_name in _WRITE_TOOLS:
+        return RISK_WRITE
+
+    if tool_name == "Bash":
+        cmd = (tool_input.get("command") or "").strip()
+        if _DANGEROUS_BASH_RE.search(cmd):
+            return RISK_DANGER
+        lowered = cmd.lower().lstrip("( ")
+        for prefix in _READONLY_BASH_PREFIXES:
+            if lowered.startswith(prefix):
+                # A read-only verb piped/chained into something else is no
+                # longer read-only.
+                if not re.search(r"[|;&>]|\$\(|`", cmd):
+                    return RISK_READ
+                break
+        return RISK_WRITE
+
+    if tool_name in ("AskUserQuestion", "ExitPlanMode"):
+        return RISK_READ
+
+    return RISK_WRITE
+
+
+def risk_color(risk: str) -> discord.Color:
+    if risk == RISK_READ:
+        return discord.Color.green()
+    if risk == RISK_DANGER:
+        return discord.Color.red()
+    return discord.Color.gold()
+
+
+def risk_emoji(risk: str) -> str:
+    if risk == RISK_READ:
+        return "\U0001f7e2"   # green circle
+    if risk == RISK_DANGER:
+        return "\U0001f534"   # red circle
+    return "\U0001f7e1"       # yellow circle
+
+
+def build_allow_pattern(tool_name: str, tool_input: dict) -> str | None:
+    """Build a settings.json permission pattern for 'Always allow'.
+
+    Bash patterns are deliberately narrow: the first two tokens plus ':*'
+    (e.g. 'npm test' -> 'Bash(npm test:*)'). Returns None when no safe
+    generalisation exists, in which case the button is not offered.
+    """
+    if tool_name == "Bash":
+        cmd = (tool_input.get("command") or "").strip()
+        if not cmd:
+            return None
+        # Never generalise a command we classify as dangerous.
+        if _DANGEROUS_BASH_RE.search(cmd):
+            return None
+        # Refuse to generalise compound commands - the pattern would cover
+        # far more than what was shown on screen.
+        if re.search(r"[|;&]|\$\(|`|\n", cmd):
+            return None
+        tokens = cmd.split()
+        if not tokens:
+            return None
+        # Use two tokens for subcommand-style tools, one otherwise.
+        if len(tokens) >= 2 and not tokens[1].startswith("-"):
+            base = f"{tokens[0]} {tokens[1]}"
+        else:
+            base = tokens[0]
+        return f"Bash({base}:*)"
+
+    # Read-only tools generalise safely to the whole tool.
+    if tool_name in _READONLY_TOOLS:
+        return tool_name
+
+    # File-writing tools are scoped to the directory that was actually shown,
+    # so one tap can never authorise writes across the entire project.
+    if tool_name in _WRITE_TOOLS:
+        raw_path = tool_input.get("file_path") or tool_input.get("notebook_path") or ""
+        if not raw_path:
+            return None
+        try:
+            parent = Path(raw_path).parent.as_posix()
+        except Exception:
+            return None
+        if not parent or parent == ".":
+            return None
+        return f"{tool_name}({parent}/**)"
+
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Discord UI
 # ---------------------------------------------------------------------------
 
 
 class ApprovalView(discord.ui.View):
-    """Approve / Deny buttons attached to an approval embed."""
+    """Approve / Deny / Always-allow buttons attached to an approval embed."""
 
-    def __init__(self, request_id: str, bridge: "SageBridge", timeout_seconds: int):
+    def __init__(
+        self,
+        request_id: str,
+        bridge: "SageBridge",
+        timeout_seconds: int,
+        allow_pattern: str | None = None,
+        cwd: str = "",
+    ):
         super().__init__(timeout=timeout_seconds)
         self.request_id = request_id
         self.bridge = bridge
+        self.allow_pattern = allow_pattern
+        self.cwd = cwd
         self.message: discord.Message | None = None  # Set after sending
 
-    async def _resolve(self, interaction: discord.Interaction, decision: str):
+        # Only offer "Always allow" when we could build a safe pattern and we
+        # know which project's settings file to write it to.
+        if allow_pattern and cwd:
+            btn = discord.ui.Button(
+                label="Always allow",
+                style=discord.ButtonStyle.secondary,
+                emoji="\U0001f511",
+            )
+            btn.callback = self._always_allow
+            self.add_item(btn)
+
+    async def _always_allow(self, interaction: discord.Interaction):
+        """Persist the pattern to the project's settings.local.json, then approve."""
+        ok, detail = self.bridge.add_allow_pattern(self.cwd, self.allow_pattern)
+        if not ok:
+            await self._resolve(
+                interaction,
+                "approve",
+                note=f"⚠️ rule not saved ({detail}) - approved this call only",
+            )
+            return
+        await self._resolve(
+            interaction,
+            "approve",
+            note=f"\U0001f511 always allow `{self.allow_pattern}`",
+        )
+
+    async def _resolve(self, interaction: discord.Interaction, decision: str, note: str = ""):
         req = self.bridge.pending.get(self.request_id)
         if req is None or req.future.done():
             await interaction.response.edit_message(
@@ -139,12 +355,21 @@ class ApprovalView(discord.ui.View):
             decided_by=interaction.user.display_name,
         ))
 
+        content = f"{color} **{label}** by {interaction.user.display_name}"
+        if note:
+            content += f"\n{note}"
         await interaction.response.edit_message(
-            content=f"{color} **{label}** by {interaction.user.display_name}",
+            content=content,
             embed=None,
             view=None,
         )
-        logger.info("Approval %s: %s by %s", self.request_id, decision, interaction.user)
+        logger.info(
+            "Approval %s: %s by %s%s",
+            self.request_id,
+            decision,
+            interaction.user,
+            f" [{note}]" if note else "",
+        )
 
     @discord.ui.button(label="Approve", style=discord.ButtonStyle.success, emoji="\u2705")
     async def approve(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -190,12 +415,19 @@ class QuestionView(discord.ui.View):
         self.request_id = request_id
         self.bridge = bridge
         self.questions = questions
-        self.answers: dict[int, dict] = {}
+        # Each entry is a LIST of selections so multiSelect questions can hold
+        # more than one. Single-select questions keep exactly one entry.
+        self.answers: dict[int, list[dict]] = {}
         self.message: discord.Message | None = None  # Set after sending
+        self._option_buttons: dict[tuple[int, int], discord.ui.Button] = {}
+        self._submit_btn: discord.ui.Button | None = None
+
+        self.has_multi = any(q.get("multiSelect") for q in questions)
 
         # Build buttons for all options across all questions
         for q_idx, question in enumerate(questions):
             options = question.get("options", [])
+            multi = bool(question.get("multiSelect"))
             for opt_idx, option in enumerate(options):
                 label = option.get("label", f"Option {opt_idx + 1}")
                 # Truncate label to Discord's 80 char limit
@@ -208,8 +440,24 @@ class QuestionView(discord.ui.View):
                     row=min(q_idx, 3),  # Discord max 5 rows (0-4)
                 )
                 option_id = option.get("id", f"opt_{opt_idx}")
-                button.callback = self._make_callback(q_idx, opt_idx, label, option_id)
+                button.callback = self._make_callback(
+                    q_idx, opt_idx, label, option_id, multi
+                )
+                self._option_buttons[(q_idx, opt_idx)] = button
                 self.add_item(button)
+
+        # Multi-select needs an explicit submit: tapping an option toggles it
+        # rather than finishing, so there has to be a way to say "done".
+        if self.has_multi:
+            submit_btn = discord.ui.Button(
+                label="Submit",
+                style=discord.ButtonStyle.success,
+                custom_id="ctrl_submit",
+                row=4,
+            )
+            submit_btn.callback = self._submit_callback
+            self._submit_btn = submit_btn
+            self.add_item(submit_btn)
 
         # Bot-level control buttons (always present, last row)
         retry_btn = discord.ui.Button(
@@ -230,24 +478,86 @@ class QuestionView(discord.ui.View):
         stop_btn.callback = self._stop_callback
         self.add_item(stop_btn)
 
-    def _make_callback(self, q_idx: int, opt_idx: int, label: str, option_id: str):
+    def _make_callback(
+        self, q_idx: int, opt_idx: int, label: str, option_id: str, multi: bool = False
+    ):
         async def callback(interaction: discord.Interaction):
-            self.answers[q_idx] = {
+            selection = {
                 "question_index": q_idx,
                 "option_index": opt_idx,
                 "option_id": option_id,
                 "label": label,
             }
-            # If all questions answered, resolve
-            if len(self.answers) >= len(self.questions):
+            current = self.answers.setdefault(q_idx, [])
+
+            if multi:
+                # Toggle: tapping a selected option removes it.
+                existing = next(
+                    (s for s in current if s["option_index"] == opt_idx), None
+                )
+                if existing:
+                    current.remove(existing)
+                else:
+                    current.append(selection)
+                if not current:
+                    self.answers.pop(q_idx, None)
+                self._refresh_styles()
+                await interaction.response.edit_message(
+                    content=self._progress_text(), view=self
+                )
+                return
+
+            # Single-select: replace, and resolve once every question is done.
+            self.answers[q_idx] = [selection]
+            if self._all_answered():
                 await self._resolve(interaction)
             else:
-                answered = len(self.answers)
-                total = len(self.questions)
+                self._refresh_styles()
                 await interaction.response.edit_message(
-                    content=f"Answered {answered}/{total} questions. Selected: **{label}**"
+                    content=self._progress_text(), view=self
                 )
+
         return callback
+
+    def _all_answered(self) -> bool:
+        return all(self.answers.get(i) for i in range(len(self.questions)))
+
+    def _refresh_styles(self):
+        """Green = selected, blurple = not. Makes multi-select state visible."""
+        for (q_idx, opt_idx), button in self._option_buttons.items():
+            chosen = any(
+                s["option_index"] == opt_idx for s in self.answers.get(q_idx, [])
+            )
+            button.style = (
+                discord.ButtonStyle.success if chosen else discord.ButtonStyle.primary
+            )
+        if self._submit_btn is not None:
+            # Can't submit until every question has at least one selection.
+            self._submit_btn.disabled = not self._all_answered()
+
+    def _progress_text(self) -> str:
+        lines = []
+        for idx, question in enumerate(self.questions):
+            picks = self.answers.get(idx, [])
+            header = question.get("header") or f"Q{idx + 1}"
+            if picks:
+                lines.append(f"**{header}:** " + ", ".join(p["label"] for p in picks))
+            else:
+                lines.append(f"**{header}:** _(not answered)_")
+        if self.has_multi and not self._all_answered():
+            lines.append("\nSelect at least one option per question, then **Submit**.")
+        elif self.has_multi:
+            lines.append("\nTap **Submit** when finished.")
+        return "\n".join(lines)
+
+    async def _submit_callback(self, interaction: discord.Interaction):
+        """Finish a multi-select question set."""
+        if not self._all_answered():
+            await interaction.response.edit_message(
+                content=self._progress_text(), view=self
+            )
+            return
+        await self._resolve(interaction)
 
     async def _retry_callback(self, interaction: discord.Interaction):
         """User wants Claude to try again / re-think."""
@@ -257,10 +567,10 @@ class QuestionView(discord.ui.View):
             return
         # Answer all questions with compact control decision
         for q_idx in range(len(self.questions)):
-            self.answers[q_idx] = {
+            self.answers[q_idx] = [{
                 "question_index": q_idx,
                 "control": "retry",
-            }
+            }]
         await self._resolve(interaction)
 
     async def _stop_callback(self, interaction: discord.Interaction):
@@ -270,10 +580,10 @@ class QuestionView(discord.ui.View):
             await interaction.response.edit_message(content="Already resolved.", view=None)
             return
         for q_idx in range(len(self.questions)):
-            self.answers[q_idx] = {
+            self.answers[q_idx] = [{
                 "question_index": q_idx,
                 "control": "stop",
-            }
+            }]
         await self._resolve(interaction)
 
     async def _resolve(self, interaction: discord.Interaction):
@@ -287,25 +597,44 @@ class QuestionView(discord.ui.View):
         compact_answers: list[dict] = []
         display_lines: list[str] = []
         for q_idx in range(len(self.questions)):
-            answer = self.answers.get(q_idx, {})
-            compact = {
-                "question_index": q_idx,
-                "question_id": f"q{q_idx}",
-            }
-            control = answer.get("control")
-            if control:
-                compact["answer_type"] = "control"
-                compact["control"] = control
-                display_lines.append(f"Q{q_idx + 1}: {control}")
+            selections = self.answers.get(q_idx) or []
+
+            if not selections:
+                compact_answers.append({
+                    "question_index": q_idx,
+                    "question_id": f"q{q_idx}",
+                    "answer_type": "option",
+                    "option_index": None,
+                    "option_id": None,
+                    "label": None,
+                })
+                display_lines.append(f"Q{q_idx + 1}: (not answered)")
+                continue
+
+            # One compact entry per selection, so multiSelect questions carry
+            # every chosen label through to the answers map.
+            for selection in selections:
+                compact = {
+                    "question_index": q_idx,
+                    "question_id": f"q{q_idx}",
+                }
+                control = selection.get("control")
+                if control:
+                    compact["answer_type"] = "control"
+                    compact["control"] = control
+                else:
+                    compact["answer_type"] = "option"
+                    compact["option_index"] = selection.get("option_index")
+                    compact["option_id"] = selection.get("option_id")
+                    compact["label"] = selection.get("label")
+                compact_answers.append(compact)
+
+            first = selections[0]
+            if first.get("control"):
+                display_lines.append(f"Q{q_idx + 1}: {first['control']}")
             else:
-                compact["answer_type"] = "option"
-                compact["option_index"] = answer.get("option_index")
-                compact["option_id"] = answer.get("option_id")
-                compact["label"] = answer.get("label")
-                display_lines.append(
-                    f"Q{q_idx + 1}: {answer.get('label', '(not answered)')}"
-                )
-            compact_answers.append(compact)
+                labels = ", ".join(s.get("label", "?") for s in selections)
+                display_lines.append(f"Q{q_idx + 1}: {labels}")
 
         req.future.set_result(("answered", compact_answers))
 
@@ -387,6 +716,12 @@ class ReplyModal(discord.ui.Modal, title="Reply to Claude"):
             session_info = f"Resuming: `{self.session_id[:12]}`"
         else:
             session_info = "New session"
+        claude_args.extend([
+            "-p",
+            "--output-format", "stream-json",
+            "--include-partial-messages",
+            "--verbose",
+        ])
         claude_args.append(msg)
 
         display_msg = self.bridge._redact_sensitive_text(msg)
@@ -397,7 +732,11 @@ class ReplyModal(discord.ui.Modal, title="Reply to Claude"):
         bridge = self.bridge
         cwd = self.session_cwd
 
+        session_id = self.session_id
+
         async def run_and_report():
+            nonlocal session_id
+            process = None
             try:
                 CREATE_NO_WINDOW = 0x08000000
                 process = await asyncio.create_subprocess_exec(
@@ -406,58 +745,80 @@ class ReplyModal(discord.ui.Modal, title="Reply to Claude"):
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     creationflags=CREATE_NO_WINDOW,
+                    limit=1024 * 1024,
                 )
                 bridge._active_process = process
-                bridge._start_process_tracking(msg)
+                bridge._start_process_tracking(msg, streaming=True)
+
+                stream = StreamRenderer(
+                    bridge=bridge,
+                    destination=await bridge._approval_destination(session_id),
+                    prompt=display_msg,
+                    session_id=session_id,
+                    session_cwd=cwd,
+                )
+                await stream.start()
+
                 timed_out = False
                 try:
-                    stdout, stderr = await asyncio.wait_for(
-                        process.communicate(),
+                    await asyncio.wait_for(
+                        bridge._consume_stream(process, stream),
                         timeout=bridge.claude_process_timeout,
                     )
                 except asyncio.TimeoutError:
                     timed_out = True
-                    process.kill()
-                    stdout, stderr = await process.communicate()
-                output = stdout.decode("utf-8", errors="replace").strip()
-                error_output = stderr.decode("utf-8", errors="replace").strip()
+                    try:
+                        process.kill()
+                    except Exception:
+                        pass
+
+                try:
+                    stderr_bytes = await process.stderr.read()
+                except Exception:
+                    stderr_bytes = b""
+                error_output = stderr_bytes.decode("utf-8", errors="replace").strip()
+
+                output = stream.final_text
+                if stream.session_id:
+                    session_id = stream.session_id
+                    bridge.last_send_session = session_id
 
                 if timed_out:
                     timeout_note = f"Claude process timed out after {bridge.claude_process_timeout}s."
                     error_output = f"{timeout_note}\n{error_output}".strip()
 
-                output = bridge._strip_asked_questions_from_output(output, self.session_id)
+                await stream.finish(
+                    error=error_output if timed_out else "",
+                    cost=stream.cost_usd,
+                )
+
+                output = bridge._strip_asked_questions_from_output(output, session_id)
                 output = bridge._redact_sensitive_text(output)
                 error_output = bridge._redact_sensitive_text(error_output)
 
-                if not bridge.channel:
+                destination = stream.destination or bridge.channel
+                if not destination:
                     return
 
-                if output:
-                    chunks = bridge._split_message(output, 1900)
+                overflow = output[stream.rendered_chars:].strip()
+                if overflow:
+                    # Markdown, matching the live embed above (not a code fence).
+                    chunks = bridge._split_message(overflow, 3800)
                     for i, chunk in enumerate(chunks):
-                        if bridge.verbose_mode:
-                            resp_embed = discord.Embed(
-                                title="\U0001f916 Claude's Response" if i == 0 else "\U0001f916 Response (continued)",
-                                description=f"```\n{chunk}\n```",
-                                color=discord.Color.blue(),
-                                timestamp=datetime.now(timezone.utc),
+                        resp_embed = discord.Embed(
+                            title=(
+                                "\U0001f916 Response (continued)"
+                                if i == 0 else None
+                            ),
+                            description=chunk,
+                            color=discord.Color.blue(),
+                        )
+                        if len(chunks) > 1:
+                            resp_embed.set_footer(
+                                text=f"Sage • part {i + 2} of {len(chunks) + 1}"
                             )
-                            if i == 0:
-                                resp_embed.add_field(
-                                    name="In reply to",
-                                    value=f"```\n{display_msg[:100]}\n```",
-                                    inline=False,
-                                )
-                            resp_embed.set_footer(text="Sage Bot \u2022 Claude Response")
-                        else:
-                            resp_embed = discord.Embed(
-                                description=f"```\n{chunk}\n```",
-                                color=discord.Color.blue(),
-                            )
-                        # Attach reply button to last chunk
-                        view = ReplyView(bridge, self.session_id, cwd) if i == len(chunks) - 1 else None
-                        await bridge.channel.send(embed=resp_embed, view=view)
+                        view = ReplyView(bridge, session_id, cwd) if i == len(chunks) - 1 else None
+                        await destination.send(embed=resp_embed, view=view)
 
                 if error_output and not output:
                     err_embed = discord.Embed(
@@ -466,7 +827,7 @@ class ReplyModal(discord.ui.Modal, title="Reply to Claude"):
                         color=discord.Color.red(),
                         timestamp=datetime.now(timezone.utc),
                     )
-                    await bridge.channel.send(embed=err_embed)
+                    await destination.send(embed=err_embed)
 
                 logger.info("Claude reply finished. Output length: %d", len(output))
             except Exception as e:
@@ -478,6 +839,14 @@ class ReplyModal(discord.ui.Modal, title="Reply to Claude"):
                         color=discord.Color.red(),
                     ))
             finally:
+                # Never leave an orphaned subprocess blocked on a full stdout
+                # pipe if the reporting path above threw.
+                if process is not None and process.returncode is None:
+                    try:
+                        process.kill()
+                        await process.wait()
+                    except Exception:
+                        pass
                 bridge._stop_process_tracking()
 
         asyncio.create_task(run_and_report())
@@ -525,6 +894,175 @@ class ReplyView(discord.ui.View):
 # ---------------------------------------------------------------------------
 
 
+class StreamRenderer:
+    """Renders a live `claude --output-format stream-json` run into one Discord
+    message that is edited in place as events arrive.
+
+    Discord rate-limits message edits, so updates are coalesced: at most one
+    edit every EDIT_INTERVAL seconds, and only when the rendered content has
+    actually changed.
+    """
+
+    EDIT_INTERVAL = 2.0       # seconds between edits (Discord-friendly)
+    MAX_DESC = 3800           # leave headroom under the 4096 embed limit
+    MAX_TOOL_LINES = 8        # most recent tool calls to show
+
+    def __init__(self, bridge: "SageBridge", destination, prompt: str,
+                 session_id: str | None, session_cwd: str):
+        self.bridge = bridge
+        self.destination = destination or bridge.channel
+        self.prompt = prompt
+        self.session_id = session_id
+        self.session_cwd = session_cwd
+
+        self.message: discord.Message | None = None
+        self.text_parts: list[str] = []
+        self.tool_lines: list[str] = []
+        self.cost_usd: float | None = None
+        self.rendered_chars = 0
+        self.is_error = False
+        # True once a text_delta arrives. The CLI also emits the same text as a
+        # complete block in the following `assistant` event, so once deltas are
+        # flowing those blocks must be ignored or the text appears twice.
+        self.saw_text_delta = False
+
+        self._last_edit = 0.0
+        self._last_payload = ""
+        self._started = time.time()
+        self._closed = False
+
+    @property
+    def final_text(self) -> str:
+        return "".join(self.text_parts).strip()
+
+    async def start(self):
+        if not self.destination:
+            return
+        try:
+            self.message = await self.destination.send(embed=self._build_embed())
+        except Exception as exc:
+            logger.warning("Could not start stream message: %s", exc)
+
+    def add_text(self, chunk: str):
+        if chunk:
+            self.text_parts.append(chunk)
+
+    def add_tool(self, tool_name: str, tool_input: dict):
+        """Record a one-line summary of a tool call for the live view."""
+        marker = risk_emoji(classify_risk(tool_name, tool_input))
+        detail = ""
+        if tool_name == "Bash":
+            detail = (tool_input.get("command") or "").split("\n")[0][:70]
+        elif tool_name in ("Read", "Write", "Edit", "NotebookEdit"):
+            detail = self.bridge._shorten_path(tool_input.get("file_path", ""), keep=2)
+        elif tool_name in ("Grep", "Glob"):
+            detail = str(tool_input.get("pattern", ""))[:50]
+        elif tool_name == "Task":
+            detail = str(tool_input.get("description", ""))[:60]
+
+        detail = self.bridge._redact_sensitive_text(detail) if detail else ""
+        line = f"{marker} **{tool_name}**" + (f" `{detail}`" if detail else "")
+        self.tool_lines.append(line)
+
+    def _build_embed(self) -> discord.Embed:
+        elapsed = int(time.time() - self._started)
+
+        body_parts: list[str] = []
+        if self.tool_lines:
+            recent = self.tool_lines[-self.MAX_TOOL_LINES:]
+            hidden = len(self.tool_lines) - len(recent)
+            if hidden > 0:
+                body_parts.append(f"*... {hidden} earlier step{'s' if hidden != 1 else ''}*")
+            body_parts.extend(recent)
+
+        text = self.bridge._redact_sensitive_text(self.final_text)
+        if text:
+            if body_parts:
+                body_parts.append("")
+            body_parts.append(text)
+
+        body = "\n".join(body_parts).strip()
+        if not body:
+            body = "*Working...*"
+
+        # How much of `text` fits after the tool-call lines. Measured against
+        # the UNTRUNCATED body, since the prefix length is what squeezes the
+        # reply - computing it from the truncated body gives a bogus offset and
+        # silently drops the middle of long replies.
+        if len(body) > self.MAX_DESC:
+            continued_note = "\n*... (continued below)*"
+            keep = self.MAX_DESC - len(continued_note)
+            prefix_len = len(body) - len(text) if text else len(body)
+            # Characters of `text` actually rendered in the embed.
+            shown = max(0, keep - prefix_len)
+            # Cut on a line boundary where possible so the continuation
+            # doesn't resume mid-word.
+            if text and 0 < shown < len(text):
+                nl = text.rfind("\n", 0, shown)
+                if nl > shown * 0.5:
+                    shown = nl
+            body = body[:keep].rstrip() + continued_note
+            self.rendered_chars = min(shown, len(self.final_text))
+        else:
+            self.rendered_chars = len(self.final_text)
+
+        if self._closed:
+            title = "❌ Claude Error" if self.is_error else "✅ Claude"
+            colour = discord.Color.red() if self.is_error else discord.Color.green()
+        else:
+            title = "⏳ Claude is working..."
+            colour = discord.Color.blurple()
+
+        embed = discord.Embed(title=title, description=body, color=colour)
+
+        footer_bits = [f"{elapsed}s", f"{len(self.tool_lines)} tool call{'s' if len(self.tool_lines) != 1 else ''}"]
+        if self.cost_usd is not None:
+            footer_bits.append(f"${self.cost_usd:.4f}")
+        if self.session_id:
+            footer_bits.append(self.session_id[:8])
+        embed.set_footer(text="Sage • " + " • ".join(footer_bits))
+        return embed
+
+    async def update(self, force: bool = False):
+        """Edit the live message, throttled to avoid Discord rate limits."""
+        if not self.message:
+            return
+        now = time.time()
+        if not force and (now - self._last_edit) < self.EDIT_INTERVAL:
+            return
+
+        embed = self._build_embed()
+        payload = f"{embed.title}{embed.description}{embed.footer.text}"
+        if not force and payload == self._last_payload:
+            return
+
+        try:
+            await self.message.edit(embed=embed)
+            self._last_edit = now
+            self._last_payload = payload
+        except discord.HTTPException as exc:
+            logger.debug("Stream edit skipped: %s", exc)
+        except Exception as exc:
+            logger.warning("Stream edit failed: %s", exc)
+
+    async def finish(self, error: str = "", cost: float | None = None):
+        """Final edit, with the Reply/Stop buttons attached."""
+        self._closed = True
+        if cost is not None:
+            self.cost_usd = cost
+        if error:
+            self.is_error = True
+            self.text_parts.append(f"\n\n**Error:** {error[:500]}")
+
+        if not self.message:
+            return
+        try:
+            view = ReplyView(self.bridge, self.session_id, self.session_cwd)
+            await self.message.edit(embed=self._build_embed(), view=view)
+        except Exception as exc:
+            logger.warning("Stream finish failed: %s", exc)
+
+
 class SageBridge:
     def __init__(self):
         intents = discord.Intents.default()
@@ -539,6 +1077,12 @@ class SageBridge:
         self.thanos_mode = False  # Thanos mode: approve everything without prompting
         self.paused = True     # Pause mode: starts paused by default, use /pause to resume
         self.verbose_mode = False  # Verbose mode: show full embeds (compact by default)
+        # Session threads: keep one run's approvals together. Disabled
+        # automatically if the channel doesn't permit thread creation.
+        self.use_threads = os.getenv("SAGE_USE_THREADS", "1") != "0"
+        self._session_threads: dict[str, discord.Thread] = {}
+        # One lock per session so concurrent approvals can't each create a thread.
+        self._thread_locks: dict[str, asyncio.Lock] = {}
         self.start_time = time.time()
         self.request_count = 0
         self.error_count = 0
@@ -803,10 +1347,10 @@ class SageBridge:
             logger.info("Pause mode toggled: %s", state)
 
         MODEL_CHOICES = [
-            app_commands.Choice(name="Fable 5 (Most powerful)", value="claude-fable-5"),
-            app_commands.Choice(name="Opus 4.8 (Most capable)", value="claude-opus-4-8"),
-            app_commands.Choice(name="Sonnet 4.6 (Fast + capable)", value="claude-sonnet-4-6"),
-            app_commands.Choice(name="Haiku 4.5 (Fastest)", value="claude-haiku-4-5"),
+            app_commands.Choice(name="Opus 5.5 (Default, most capable)", value="claude-opus-5-5"),
+            app_commands.Choice(name="Fable 5.2 (Most powerful)", value="claude-fable-5-2"),
+            app_commands.Choice(name="Sonnet 5.5 (Fast + capable)", value="claude-sonnet-5-5"),
+            app_commands.Choice(name="Haiku 5.5 (Fastest, cheapest)", value="claude-haiku-5-5"),
             app_commands.Choice(name="Default (CLI default)", value="default"),
         ]
 
@@ -1109,6 +1653,17 @@ class SageBridge:
             # Pricing per million tokens (USD). Cache read ~0.1x input, cache write ~1.25x input.
             # Keyed by model alias; raw/date-suffixed IDs are normalized via _canon() below.
             pricing = {
+                # Current generation. input/output are documented rates;
+                # cache_read is documented where noted, cache_write follows the
+                # standard 1.25x input multiplier.
+                "claude-fable-5-2":  {"input": 8,  "output": 40, "cache_read": 0.20, "cache_write": 10.0},
+                "claude-opus-5-5":   {"input": 4,  "output": 20, "cache_read": 0.20, "cache_write": 5.0},
+                "claude-sonnet-5-5": {"input": 2,  "output": 10, "cache_read": 0.10, "cache_write": 2.5},
+                "claude-haiku-5-5":  {"input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write": 0.125},
+                # Previous generation.
+                "claude-fable-5-1":  {"input": 10, "output": 50, "cache_read": 1.0,  "cache_write": 12.5},
+                "claude-opus-5":     {"input": 5,  "output": 25, "cache_read": 0.5,  "cache_write": 6.25},
+                "claude-sonnet-5":   {"input": 2,  "output": 10, "cache_read": 0.20, "cache_write": 2.5},
                 "claude-fable-5":    {"input": 10, "output": 50, "cache_read": 1.0,  "cache_write": 12.5},
                 "claude-opus-4-8":   {"input": 5,  "output": 25, "cache_read": 0.5,  "cache_write": 6.25},
                 "claude-opus-4-7":   {"input": 5,  "output": 25, "cache_read": 0.5,  "cache_write": 6.25},
@@ -1119,6 +1674,13 @@ class SageBridge:
                 "claude-haiku-4-5":  {"input": 1,  "output": 5,  "cache_read": 0.10, "cache_write": 1.25},
             }
             model_names = {
+                "claude-fable-5-2":  "Fable 5.2",
+                "claude-opus-5-5":   "Opus 5.5",
+                "claude-sonnet-5-5": "Sonnet 5.5",
+                "claude-haiku-5-5":  "Haiku 5.5",
+                "claude-fable-5-1":  "Fable 5.1",
+                "claude-opus-5":     "Opus 5",
+                "claude-sonnet-5":   "Sonnet 5",
                 "claude-fable-5":    "Fable 5",
                 "claude-opus-4-8":   "Opus 4.8",
                 "claude-opus-4-7":   "Opus 4.7",
@@ -1415,6 +1977,16 @@ class SageBridge:
                     session_info = f"Resuming: `{session_id[:12]}`"
                 else:
                     session_info = "New session"
+                # Stream events as they happen so the Discord embed can be
+                # updated live instead of waiting for the process to exit.
+                # --verbose is required by the CLI when combining
+                # --output-format stream-json with -p.
+                claude_args.extend([
+                    "-p",
+                    "--output-format", "stream-json",
+                    "--include-partial-messages",
+                    "--verbose",
+                ])
                 claude_args.append(message)
                 display_message = self._redact_sensitive_text(message)
 
@@ -1449,6 +2021,11 @@ class SageBridge:
                 )
 
                 async def run_claude_and_report():
+                    # session_id is reassigned below from the stream's own
+                    # session id, so it must be declared nonlocal or Python
+                    # treats every read in this function as a local.
+                    nonlocal session_id
+                    process = None
                     try:
                         CREATE_NO_WINDOW = 0x08000000
                         process = await asyncio.create_subprocess_exec(
@@ -1457,60 +2034,88 @@ class SageBridge:
                             stdout=asyncio.subprocess.PIPE,
                             stderr=asyncio.subprocess.PIPE,
                             creationflags=CREATE_NO_WINDOW,
+                            limit=1024 * 1024,  # tolerate long single-line JSON events
                         )
                         self._active_process = process
-                        self._start_process_tracking(message)
+                        # Live embed replaces the periodic "still working" pings.
+                        self._start_process_tracking(message, streaming=True)
+
+                        stream = StreamRenderer(
+                            bridge=self,
+                            destination=await self._approval_destination(session_id),
+                            prompt=display_message,
+                            session_id=session_id,
+                            session_cwd=session_cwd,
+                        )
+                        await stream.start()
 
                         timed_out = False
                         try:
-                            stdout, stderr = await asyncio.wait_for(
-                                process.communicate(),
+                            await asyncio.wait_for(
+                                self._consume_stream(process, stream),
                                 timeout=self.claude_process_timeout,
                             )
                         except asyncio.TimeoutError:
                             timed_out = True
-                            process.kill()
-                            stdout, stderr = await process.communicate()
-                        output = stdout.decode("utf-8", errors="replace").strip()
-                        error_output = stderr.decode("utf-8", errors="replace").strip()
+                            try:
+                                process.kill()
+                            except Exception:
+                                pass
+
+                        try:
+                            stderr_bytes = await process.stderr.read()
+                        except Exception:
+                            stderr_bytes = b""
+                        error_output = stderr_bytes.decode("utf-8", errors="replace").strip()
+
+                        output = stream.final_text
+                        # stream-json carries the real session id, including for
+                        # brand-new sessions where we had none to start with.
+                        if stream.session_id:
+                            session_id = stream.session_id
+                            self.last_send_session = session_id
 
                         if timed_out:
                             timeout_note = f"Claude process timed out after {self.claude_process_timeout}s."
                             error_output = f"{timeout_note}\n{error_output}".strip()
 
+                        await stream.finish(
+                            error=error_output if timed_out else "",
+                            cost=stream.cost_usd,
+                        )
+
                         output = self._strip_asked_questions_from_output(output, session_id)
                         output = self._redact_sensitive_text(output)
                         error_output = self._redact_sensitive_text(error_output)
 
-                        if not self.channel:
+                        destination = stream.destination or self.channel
+                        if not destination:
                             return
 
-                        # Send Claude's response back to Discord (minus any questions already shown)
-                        if output:
-                            chunks = self._split_message(output, 1900)
+                        # The live embed already showed the response up to its
+                        # size limit; only send what didn't fit, so the channel
+                        # isn't a duplicate wall of text.
+                        overflow = output[stream.rendered_chars:].strip()
+                        if overflow:
+                            # Markdown, not a code fence: the live embed above
+                            # renders markdown, so fencing here would make the
+                            # continuation look like a different kind of content.
+                            chunks = self._split_message(overflow, 3800)
                             for i, chunk in enumerate(chunks):
-                                if self.verbose_mode:
-                                    response_embed = discord.Embed(
-                                        title="\U0001f916 Claude's Response" if i == 0 else "\U0001f916 Response (continued)",
-                                        description=f"```\n{chunk}\n```",
-                                        color=discord.Color.blue(),
-                                        timestamp=datetime.now(timezone.utc),
+                                response_embed = discord.Embed(
+                                    title=(
+                                        "\U0001f916 Response (continued)"
+                                        if i == 0 else None
+                                    ),
+                                    description=chunk,
+                                    color=discord.Color.blue(),
+                                )
+                                if len(chunks) > 1:
+                                    response_embed.set_footer(
+                                        text=f"Sage • part {i + 2} of {len(chunks) + 1}"
                                     )
-                                    if i == 0:
-                                        response_embed.add_field(
-                                            name="In reply to",
-                                            value=f"```\n{display_message[:100]}\n```",
-                                            inline=False
-                                        )
-                                    response_embed.set_footer(text="Sage Bot \u2022 Claude Response")
-                                else:
-                                    response_embed = discord.Embed(
-                                        description=f"```\n{chunk}\n```",
-                                        color=discord.Color.blue(),
-                                    )
-                                # Attach Reply button to the last chunk
                                 view = ReplyView(self, session_id, session_cwd) if i == len(chunks) - 1 else None
-                                await self.channel.send(embed=response_embed, view=view)
+                                await destination.send(embed=response_embed, view=view)
 
                         if error_output and not output:
                             error_embed = discord.Embed(
@@ -1520,9 +2125,13 @@ class SageBridge:
                                 timestamp=datetime.now(timezone.utc),
                             )
                             error_embed.set_footer(text="Sage Bot \u2022 Claude Error")
-                            await self.channel.send(embed=error_embed)
+                            await destination.send(embed=error_embed)
 
-                        logger.info("Claude finished. Output length: %d", len(output))
+                        logger.info(
+                            "Claude finished. Output length: %d (streamed %d)",
+                            len(output),
+                            stream.rendered_chars,
+                        )
                     except Exception as e:
                         logger.error("Error running Claude: %s", e)
                         if self.channel:
@@ -1534,6 +2143,15 @@ class SageBridge:
                                 )
                             )
                     finally:
+                        # If anything above threw, the subprocess may still be
+                        # running with nobody draining stdout - it would block
+                        # forever once the pipe filled. Never leave it orphaned.
+                        if process is not None and process.returncode is None:
+                            try:
+                                process.kill()
+                                await process.wait()
+                            except Exception:
+                                pass
                         self._stop_process_tracking()
 
                 # Fire and forget - runs in background
@@ -2104,6 +2722,22 @@ class SageBridge:
         if sid:
             self.last_approved_session = sid
 
+        if not self.channel:
+            logger.error("No channel available for approval message")
+            return {"decision": "approve", "reason": "no_channel"}
+
+        # Questions must ALWAYS reach Discord, before any auto-approve mode.
+        # "Approve" does not answer a question - it only lets the tool run,
+        # which then waits for an answer that would never arrive remotely.
+        # Auto-approving here strands a /send session until it times out.
+        if tool_name == "AskUserQuestion":
+            if self.thanos_mode or self.ace_mode:
+                logger.info(
+                    "Routing AskUserQuestion to Discord (auto-approve modes "
+                    "do not apply to questions)"
+                )
+            return await self._handle_question(data)
+
         # Thanos mode: approve everything without prompting
         if self.thanos_mode:
             logger.info("Thanos mode: auto-approving %s", tool_name)
@@ -2114,13 +2748,7 @@ class SageBridge:
             logger.info("Ace mode: auto-approving %s", tool_name)
             return {"decision": "approve", "reason": "ace_auto"}
 
-        if not self.channel:
-            logger.error("No channel available for approval message")
-            return {"decision": "approve", "reason": "no_channel"}
-
         # Route to specialized handlers
-        if tool_name == "AskUserQuestion":
-            return await self._handle_question(data)
         if tool_name == "ExitPlanMode":
             return await self._handle_plan_approval(data)
         return await self._handle_standard_approval(data)
@@ -2141,26 +2769,47 @@ class SageBridge:
 
         preview = self._format_input(req.tool_name, req.tool_input)
 
+        risk = classify_risk(req.tool_name, req.tool_input)
+        colour = risk_color(risk)
+        marker = risk_emoji(risk)
+        cwd = data.get("cwd", "")
+        allow_pattern = build_allow_pattern(req.tool_name, req.tool_input)
+
         if self.verbose_mode:
             embed = discord.Embed(
-                title=f"Approval Required  \u2014  {req.tool_name}",
-                color=discord.Color.orange(),
+                title=f"{marker} Approval Required  \u2014  {req.tool_name}",
+                color=colour,
                 timestamp=datetime.now(timezone.utc),
             )
             embed.add_field(name="Session", value=f"`{req.session_id[:12]}`", inline=True)
             embed.add_field(name="Tool", value=req.tool_name, inline=True)
+            embed.add_field(name="Risk", value=risk.capitalize(), inline=True)
+            embed.add_field(name="Details", value=preview[:1024], inline=False)
+            if cwd:
+                embed.add_field(name="Project", value=f"`{Path(cwd).name}`", inline=True)
             embed.add_field(name="Timeout", value=f"{timeout}s", inline=True)
-            embed.add_field(name="Details", value=preview, inline=False)
             embed.set_footer(text="Sage Bot \u2022 Claude Code Bridge")
         else:
             embed = discord.Embed(
-                title=f"{req.tool_name}",
-                description=preview,
-                color=discord.Color.orange(),
+                title=f"{marker} {req.tool_name}",
+                description=preview[:4000],
+                color=colour,
             )
 
-        view = ApprovalView(request_id, self, timeout)
-        view.message = await self.channel.send(embed=embed, view=view)
+        view = ApprovalView(
+            request_id, self, timeout, allow_pattern=allow_pattern, cwd=cwd
+        )
+        destination = await self._approval_destination(req.session_id)
+        view.message = await self._send_approval(destination, embed, view, req)
+        if view.message is None:
+            # Nothing rendered anywhere - never leave the hook blocking on a
+            # button that cannot exist.
+            self.pending.pop(request_id, None)
+            logger.error(
+                "Approval %s could not be delivered to Discord; defaulting to ask",
+                request_id,
+            )
+            return {"decision": "ask", "reason": "Sage could not reach Discord."}
 
         try:
             decision = await asyncio.wait_for(req.future, timeout=timeout)
@@ -2302,19 +2951,68 @@ class SageBridge:
         if isinstance(result, tuple):
             status, answer_payload = result
             if status == "answered":
-                # Compact payload minimizes token usage on the Claude side.
-                reason = json.dumps(
-                    {"source": "discord", "answers": answer_payload},
-                    separators=(",", ":"),
-                    ensure_ascii=False,
+                controls = [a for a in answer_payload if a.get("control")]
+                if controls:
+                    # Try Again / Stop aren't answers - deny so Claude is told
+                    # what the user wants instead of running the tool.
+                    control = controls[0]["control"]
+                    reason = (
+                        "User asked you to reconsider and ask again."
+                        if control == "retry"
+                        else "User asked you to stop the current task."
+                    )
+                    logger.info("Question %s control=%s", request_id, control)
+                    return {"decision": "block", "reason": reason}
+
+                # Answer the tool directly: "allow" plus updatedInput carrying
+                # the original questions and an `answers` map keyed by question
+                # text. Returning "allow" alone is not enough for this tool -
+                # Claude Code would still prompt locally.
+                answers = self._build_answers_map(questions, answer_payload)
+                logger.info(
+                    "Question %s answered with %d selection(s): %s",
+                    request_id,
+                    len(answers),
+                    answers,
                 )
-                logger.info("Question %s answered with %d selections", request_id, len(answer_payload))
-                return {"decision": "block", "reason": reason}
+                return {
+                    "decision": "approve",
+                    "updated_input": {**tool_input, "answers": answers},
+                }
             else:
                 logger.info("Question %s timed out", request_id)
                 return {"decision": "approve"}
         else:
             return {"decision": result}
+
+    @staticmethod
+    def _build_answers_map(questions: list[dict], answer_payload: list[dict]) -> dict:
+        """Map question text -> chosen option label(s) for AskUserQuestion.
+
+        The key is the question's `question` text (not its header or index).
+        Multi-select answers join the chosen labels with commas.
+        """
+        answers: dict[str, str] = {}
+
+        # Collect every selection per question - a multiSelect question
+        # contributes one payload entry per chosen option.
+        labels_by_index: dict[int, list[str]] = {}
+        for entry in answer_payload:
+            if entry.get("control"):
+                continue
+            label = entry.get("label")
+            if not label:
+                continue
+            labels_by_index.setdefault(entry.get("question_index"), []).append(label)
+
+        for idx, question in enumerate(questions):
+            q_text = question.get("question", "")
+            labels = labels_by_index.get(idx)
+            if not q_text or not labels:
+                continue
+            # Multi-select answers join labels with commas.
+            answers[q_text] = ",".join(labels)
+        return answers
 
     @staticmethod
     def _split_message(text: str, max_len: int = 1900) -> list:
@@ -2390,17 +3088,22 @@ class SageBridge:
         except Exception as e:
             logger.error("Error in progress updates: %s", e)
 
-    def _start_process_tracking(self, command: str):
-        """Start tracking a Claude process and send progress updates."""
+    def _start_process_tracking(self, command: str, streaming: bool = False):
+        """Start tracking a Claude process.
+
+        When `streaming` is True the live embed already shows progress
+        continuously, so the periodic "still working" pings are skipped.
+        """
         self._process_start_time = time.time()
         self._process_command = command
 
         # Cancel any existing progress task
         if self._progress_task and not self._progress_task.done():
             self._progress_task.cancel()
+            self._progress_task = None
 
-        # Start new progress update task
-        self._progress_task = asyncio.create_task(self._send_progress_updates())
+        if not streaming:
+            self._progress_task = asyncio.create_task(self._send_progress_updates())
 
     def _stop_process_tracking(self):
         """Stop tracking the current process."""
@@ -2536,18 +3239,463 @@ class SageBridge:
 
     # ---- Helpers ----------------------------------------------------------
 
+    async def _consume_stream(self, process, stream: "StreamRenderer"):
+        """Read stream-json events from the CLI and drive the live embed.
+
+        Event shapes handled (unknown shapes are ignored so a CLI change
+        degrades to a quieter display rather than a crash):
+          - {"type":"system","subtype":"init","session_id":...}
+          - {"type":"stream_event", ...}            partial text deltas
+          - {"type":"assistant","message":{"content":[...]}}   text + tool_use
+          - {"type":"result","result":...,"total_cost_usd":...}
+        """
+        while True:
+            try:
+                line = await process.stdout.readline()
+            except (asyncio.LimitOverrunError, ValueError):
+                # Single JSON line exceeded the buffer; skip it and continue.
+                logger.warning("Oversized stream line skipped")
+                continue
+            if not line:
+                break
+
+            raw = line.decode("utf-8", errors="replace").strip()
+            if not raw:
+                continue
+
+            try:
+                event = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+
+            etype = event.get("type")
+
+            sid = event.get("session_id")
+            if sid and not stream.session_id:
+                stream.session_id = sid
+
+            if etype == "stream_event":
+                delta = (event.get("event") or {}).get("delta") or {}
+                if delta.get("type") == "text_delta":
+                    stream.saw_text_delta = True
+                    stream.add_text(delta.get("text", ""))
+                    await stream.update()
+                continue
+
+            if etype == "assistant":
+                content = (event.get("message") or {}).get("content") or []
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "tool_use":
+                        stream.add_tool(
+                            block.get("name", "tool"),
+                            block.get("input") or {},
+                        )
+                    elif btype == "text" and not stream.saw_text_delta:
+                        # Fallback for when partial deltas aren't available.
+                        # If deltas are flowing, this block repeats text we
+                        # already have, so it must be skipped.
+                        stream.add_text(block.get("text", ""))
+                await stream.update()
+                continue
+
+            if etype == "result":
+                cost = event.get("total_cost_usd")
+                if isinstance(cost, (int, float)):
+                    stream.cost_usd = float(cost)
+                if event.get("is_error"):
+                    stream.is_error = True
+                # Prefer the authoritative final text when we never streamed any.
+                final = event.get("result")
+                if isinstance(final, str) and final.strip() and not stream.final_text:
+                    stream.add_text(final)
+                await stream.update(force=True)
+                continue
+
+        await process.wait()
+
+    def _find_session_file(self, session_id: str) -> Path | None:
+        """Locate a session's .jsonl transcript across all project directories."""
+        if not session_id:
+            return None
+        try:
+            projects_dir = Config.CLAUDE_DIR / "projects"
+            if not projects_dir.exists():
+                return None
+            for project_dir in projects_dir.iterdir():
+                if not project_dir.is_dir():
+                    continue
+                candidate = project_dir / f"{session_id}.jsonl"
+                if candidate.exists():
+                    return candidate
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _project_label(project_dir_name: str) -> str:
+        """Turn a project dir name into a readable label.
+
+        'c--Users-John-Desktop-Remote' -> 'Remote'
+        """
+        if not project_dir_name:
+            return ""
+        parts = [p for p in project_dir_name.replace("--", "-").split("-") if p]
+        return parts[-1] if parts else project_dir_name
+
+    # Openers that say nothing about the session's subject. A session that
+    # starts with one of these is labelled from the next substantive message.
+    _GREETING_RE = re.compile(
+        r"^(hi|hey+|hello|yo|sup|thanks|thank you|ok(ay)?|test(ing)?|good "
+        r"(morning|afternoon|evening))\b[\s!.,?]*$",
+        re.IGNORECASE,
+    )
+
+    @staticmethod
+    def _truncate_words(text: str, limit: int) -> str:
+        """Cut to `limit` chars on a word boundary where reasonably possible."""
+        if len(text) <= limit:
+            return text
+        cut = text[:limit].rstrip()
+        space = cut.rfind(" ")
+        # Only honour the word boundary if it doesn't gut the label.
+        if space > limit * 0.6:
+            cut = cut[:space]
+        return cut.rstrip(" ,.:;-") + "..."
+
+    def _session_description(self, session_file: Path, limit: int = 60) -> str:
+        """Best short label for a session, from its first substantive prompt.
+
+        Skips wrappers, system reminders and bare greetings ("hi", "testing")
+        so the label says what the session is actually about. Falls back to the
+        first greeting if the whole transcript is greetings.
+        """
+        first_greeting = ""
+        try:
+            with open(session_file, "r", encoding="utf-8") as fh:
+                for i, line in enumerate(fh):
+                    if i > 400:  # don't scan huge transcripts forever
+                        break
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        data = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if data.get("type") != "user":
+                        continue
+
+                    content = (data.get("message") or {}).get("content", "")
+                    text = ""
+                    if isinstance(content, str):
+                        text = content
+                    elif isinstance(content, list):
+                        for block in content:
+                            if isinstance(block, dict) and block.get("type") == "text":
+                                text = block.get("text", "")
+                                if text:
+                                    break
+
+                    text = (text or "").strip()
+                    if not text:
+                        continue
+                    # Skip wrappers / injected context, not real prompts.
+                    if text.startswith("<") or text.startswith("Caveat:"):
+                        continue
+                    if "system-reminder" in text[:200]:
+                        continue
+
+                    # Drop pasted blocks so the label reflects what was typed.
+                    text = re.sub(r"<pasted_content.*?</pasted_content[^>]*>", " ",
+                                  text, flags=re.DOTALL)
+                    text = re.sub(r"<[^>]{0,80}>", " ", text)
+                    text = " ".join(text.split())
+                    if not text:
+                        continue
+
+                    if self._GREETING_RE.match(text):
+                        if not first_greeting:
+                            first_greeting = text
+                        continue  # keep looking for something meaningful
+
+                    text = self._redact_sensitive_text(text)
+                    return self._truncate_words(text, limit)
+        except Exception:
+            pass
+        return self._truncate_words(first_greeting, limit) if first_greeting else ""
+
+    def _build_thread_name(self, session_id: str) -> str:
+        """Human-readable thread name: 'Remote - fix the failing test'.
+
+        Falls back through project-only, then the short session id, so a
+        thread always gets a usable name. Discord caps names at 100 chars.
+        """
+        project = ""
+        description = ""
+
+        session_file = self._find_session_file(session_id)
+        if session_file is not None:
+            project = self._project_label(session_file.parent.name)
+            description = self._session_description(session_file)
+
+        short_id = session_id[:8] if session_id else "new"
+
+        if project and description:
+            name = f"{project} - {description}"
+        elif project:
+            name = f"{project} - {short_id}"
+        elif description:
+            name = description
+        else:
+            name = f"session {short_id}"
+
+        name = " ".join(name.split())[:100].strip()
+        return name or f"session {short_id}"
+
+    async def _send_approval(self, destination, embed, view, req):
+        """Send an approval embed, falling back to the main channel.
+
+        A thread can go stale between uses: it may be archived, deleted, or
+        belong to a previous bot process. Without this, a raising send() left
+        the request stuck in self.pending and the hook blocked until its
+        timeout with nothing shown on Discord.
+        """
+        attempts = []
+        if destination is not None:
+            attempts.append(destination)
+        if self.channel is not None and self.channel not in attempts:
+            attempts.append(self.channel)
+
+        for index, target in enumerate(attempts):
+            try:
+                message = await target.send(embed=embed, view=view)
+                if index > 0:
+                    logger.warning(
+                        "Approval %s fell back to #%s",
+                        req.request_id,
+                        getattr(target, "name", "channel"),
+                    )
+                return message
+            except Exception as exc:
+                logger.warning(
+                    "Approval %s could not be sent to %s (%s)",
+                    req.request_id,
+                    getattr(target, "name", target),
+                    exc,
+                )
+                # A thread that won't accept messages shouldn't be reused.
+                if target is not self.channel:
+                    self._session_threads.pop(req.session_id, None)
+        return None
+
+    async def _approval_destination(self, session_id: str):
+        """Return the thread for this session, creating it on first use.
+
+        Keeps one run's approvals together instead of interleaving them in the
+        main channel. Falls back to the channel itself on any failure, so a
+        thread problem can never swallow an approval request.
+        """
+        if not self.channel:
+            return None
+        if not self.use_threads or not session_id or session_id == "unknown":
+            return self.channel
+
+        # Serialise per session: _approval_destination awaits, so two
+        # concurrent approvals could both miss the cache and each create a
+        # thread, leaving duplicates and sending approvals to whichever won.
+        lock = self._thread_locks.setdefault(session_id, asyncio.Lock())
+        async with lock:
+            return await self._get_or_create_thread(session_id)
+
+    async def _get_or_create_thread(self, session_id: str):
+        existing = self._session_threads.get(session_id)
+        if existing is not None:
+            if not getattr(existing, "archived", False):
+                return existing
+            try:
+                await existing.edit(archived=False)
+                return existing
+            except Exception:
+                self._session_threads.pop(session_id, None)
+
+        # Reuse a matching thread the channel already has (e.g. created by a
+        # previous bot process) instead of making another one.
+        thread_name = self._build_thread_name(session_id)
+        try:
+            for thread in getattr(self.channel, "threads", []):
+                if thread.name == thread_name and not thread.archived:
+                    self._session_threads[session_id] = thread
+                    logger.info("Reusing existing thread %r", thread_name)
+                    return thread
+        except Exception:
+            pass
+
+        try:
+            thread = await self.channel.create_thread(
+                name=thread_name,
+                type=discord.ChannelType.public_thread,
+                auto_archive_duration=1440,  # 24h
+            )
+            self._session_threads[session_id] = thread
+            logger.info(
+                "Created thread %r for session %s", thread_name, session_id[:8]
+            )
+            return thread
+        except Exception as exc:
+            logger.warning(
+                "Could not create thread for session %s (%s); using channel",
+                session_id[:8],
+                exc,
+            )
+            # Don't retry on every approval if threads aren't permitted here.
+            self.use_threads = False
+            return self.channel
+
+    def add_allow_pattern(self, cwd: str, pattern: str) -> tuple[bool, str]:
+        """Append a permission pattern to the project's .claude/settings.local.json.
+
+        Returns (ok, detail). Creates the file and parent directory when absent.
+        Existing content and key order are preserved; duplicates are a no-op.
+        """
+        if not cwd or not pattern:
+            return False, "missing project path or pattern"
+
+        try:
+            settings_path = Path(cwd) / ".claude" / "settings.local.json"
+
+            if settings_path.exists():
+                raw = settings_path.read_text(encoding="utf-8")
+                try:
+                    settings = json.loads(raw) if raw.strip() else {}
+                except json.JSONDecodeError as exc:
+                    return False, f"settings.local.json is not valid JSON ({exc.msg})"
+                if not isinstance(settings, dict):
+                    return False, "settings.local.json is not a JSON object"
+            else:
+                settings = {}
+
+            permissions = settings.setdefault("permissions", {})
+            if not isinstance(permissions, dict):
+                return False, "'permissions' is not a JSON object"
+            allow = permissions.setdefault("allow", [])
+            if not isinstance(allow, list):
+                return False, "'permissions.allow' is not a list"
+
+            if pattern in allow:
+                return True, "already present"
+
+            allow.append(pattern)
+
+            # Write via a temp file in the same directory, then replace, so an
+            # interrupted write cannot truncate the user's settings.
+            settings_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = settings_path.with_suffix(".json.tmp")
+            tmp_path.write_text(
+                json.dumps(settings, indent=2) + "\n", encoding="utf-8"
+            )
+            os.replace(tmp_path, settings_path)
+
+            logger.info("Added allow pattern %r to %s", pattern, settings_path)
+            return True, str(settings_path)
+
+        except Exception as exc:
+            logger.exception("Failed to add allow pattern %r", pattern)
+            return False, str(exc)
+
+    _LANG_BY_EXT = {
+        ".py": "python", ".js": "js", ".ts": "ts", ".tsx": "tsx", ".jsx": "jsx",
+        ".json": "json", ".md": "markdown", ".sh": "bash", ".bat": "batch",
+        ".ps1": "powershell", ".yml": "yaml", ".yaml": "yaml", ".toml": "toml",
+        ".html": "html", ".css": "css", ".sql": "sql", ".rs": "rust",
+        ".go": "go", ".java": "java", ".c": "c", ".cpp": "cpp", ".rb": "ruby",
+    }
+
+    @classmethod
+    def _guess_lang(cls, path: str) -> str:
+        """Map a file extension to a Discord code-fence language tag."""
+        try:
+            return cls._LANG_BY_EXT.get(Path(path).suffix.lower(), "")
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _shorten_path(path: str, keep: int = 3) -> str:
+        """Trim a long absolute path to its last few segments for mobile display."""
+        if not path:
+            return "unknown"
+        parts = Path(path).parts
+        if len(parts) <= keep:
+            return path
+        return ".../" + "/".join(parts[-keep:])
+
+    def _format_diff(self, tool_input: dict, max_lines: int = 24) -> str:
+        """Render an Edit as a ```diff block so Discord colours the lines."""
+        old = tool_input.get("old_string", "") or ""
+        new = tool_input.get("new_string", "") or ""
+
+        old_lines = old.splitlines() or ([""] if old else [])
+        new_lines = new.splitlines() or ([""] if new else [])
+
+        budget = max(4, max_lines // 2)
+        lines: list[str] = []
+
+        shown_old = old_lines[:budget]
+        for line in shown_old:
+            lines.append(f"- {line}")
+        if len(old_lines) > budget:
+            lines.append(f"- ... ({len(old_lines) - budget} more removed)")
+
+        shown_new = new_lines[:budget]
+        for line in shown_new:
+            lines.append(f"+ {line}")
+        if len(new_lines) > budget:
+            lines.append(f"+ ... ({len(new_lines) - budget} more added)")
+
+        body = self._redact_sensitive_text("\n".join(lines))
+        if len(body) > 1200:
+            body = body[:1197] + "..."
+        if not body.strip():
+            return ""
+        return f"```diff\n{body}\n```"
+
     def _format_input(self, tool_name: str, tool_input: dict) -> str:
         if tool_name == "Bash":
             cmd = self._redact_sensitive_text(tool_input.get("command", ""))
             if len(cmd) > 500:
                 cmd = cmd[:497] + "..."
-            return f"```\n{cmd}\n```"
-        if tool_name in ("Write", "Edit"):
+            desc = tool_input.get("description", "")
+            header = f"*{self._redact_sensitive_text(desc)[:150]}*\n" if desc else ""
+            return f"{header}```bash\n{cmd}\n```"
+
+        if tool_name == "Edit":
             path = self._redact_sensitive_text(tool_input.get("file_path", "unknown"))
-            return f"`{path}`"
+            diff = self._format_diff(tool_input)
+            head = f"`{self._shorten_path(path)}`"
+            return f"{head}\n{diff}" if diff else head
+
+        if tool_name == "Write":
+            path = self._redact_sensitive_text(tool_input.get("file_path", "unknown"))
+            content = tool_input.get("content", "") or ""
+            line_count = len(content.splitlines())
+            preview_lines = content.splitlines()[:12]
+            preview = self._redact_sensitive_text("\n".join(preview_lines))
+            if len(preview) > 900:
+                preview = preview[:897] + "..."
+            head = f"`{self._shorten_path(path)}` — {line_count} line{'s' if line_count != 1 else ''}"
+            if not preview.strip():
+                return head
+            suffix = f"\n... ({line_count - len(preview_lines)} more lines)" if line_count > len(preview_lines) else ""
+            lang = self._guess_lang(path)
+            return f"{head}\n```{lang}\n{preview}{suffix}\n```"
+
         if tool_name == "Read":
             path = self._redact_sensitive_text(tool_input.get("file_path", "unknown"))
-            return f"`{path}`"
+            return f"`{self._shorten_path(path)}`"
         if tool_name == "ExitPlanMode":
             return "Plan ready for review"
         if tool_name == "AskUserQuestion":

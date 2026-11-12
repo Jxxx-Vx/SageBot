@@ -5,11 +5,23 @@ Sends an approval request to the Sage Bot and blocks until the user
 approves/denies on Discord or the request times out.
 
 Handles special tools:
-  - ExitPlanMode: reads plan file and sends content to Discord for review
-  - AskUserQuestion: sends questions to Discord, returns user's answer as block reason
+  - ExitPlanMode: sends the plan to Discord, then approves by echoing the
+    tool input back as updatedInput (an allow alone still shows the dialog)
+  - AskUserQuestion: sends questions to Discord and answers the tool directly
+    via updatedInput.answers, so Claude receives a real answer
 
-Stdout JSON: {"decision": "approve"} or {"decision": "block", "reason": "..."}
-On bot-down: defaults to "approve" (don't block Claude's work).
+Stdout JSON (current PreToolUse schema):
+  {"hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "allow" | "deny" | "ask",
+     "permissionDecisionReason": "...",       # optional
+     "updatedInput": {...}                     # optional, allow only
+  }}
+
+Printing nothing (exit 0) leaves the decision to Claude Code - that is what
+pause mode does.
+
+On bot-down: defaults to allow (don't block Claude's work).
 """
 
 import json
@@ -33,11 +45,40 @@ GLOBAL_SETTINGS_PATH = Config.GLOBAL_SETTINGS_PATH
 PLANS_DIR = Config.PLANS_DIR
 
 
-def respond(decision: str, reason: str = ""):
-    """Write decision to stdout and flush immediately (critical on Windows pipes)."""
-    payload = {"decision": decision}
+# Map the bot's vocabulary onto the current hook schema.
+# Legacy top-level {"decision": "approve"|"block"} is deprecated for PreToolUse;
+# the current form is hookSpecificOutput.permissionDecision with
+# allow | deny | ask. ("approve"/"block" still map to allow/deny today, but
+# emitting the current shape unlocks updatedInput, which is what lets this hook
+# answer AskUserQuestion and ExitPlanMode instead of blocking them.)
+_DECISION_MAP = {
+    "approve": "allow",
+    "allow": "allow",
+    "block": "deny",
+    "deny": "deny",
+    "ask": "ask",
+}
+
+
+def respond(decision: str, reason: str = "", updated_input: dict | None = None):
+    """Emit a PreToolUse decision and flush immediately (critical on Windows pipes).
+
+    `updated_input` replaces the tool's entire input object, so callers must
+    pass every field, not just the changed ones. It is only meaningful
+    alongside an "allow" decision.
+    """
+    permission_decision = _DECISION_MAP.get(decision, "allow")
+
+    hook_output = {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": permission_decision,
+    }
     if reason:
-        payload["reason"] = reason
+        hook_output["permissionDecisionReason"] = reason
+    if updated_input is not None and permission_decision == "allow":
+        hook_output["updatedInput"] = updated_input
+
+    payload = {"hookSpecificOutput": hook_output}
     sys.stdout.write(json.dumps(payload) + "\n")
     sys.stdout.flush()
 
@@ -139,8 +180,9 @@ def main():
         if tool_name == "ExitPlanMode":
             payload["plan_content"] = get_latest_plan_content()
 
-        # ExitPlanMode is NOT in the hook matcher by default (removed to avoid issues).
-        # If you want remote plan approval, add it back to the matcher and this code will handle it.
+        # ExitPlanMode IS in the PreToolUse matcher in settings.json, so plan
+        # approvals route through Discord like any other tool. The plan dialog
+        # is skipped only because the allow below carries updatedInput.
 
         response = requests.post(
             f"{BOT_URL}/approval",
@@ -149,18 +191,57 @@ def main():
         )
 
         result = response.json()
+
+        # Pause mode returns {} so Claude Code applies its own permissions.
+        if not result:
+            log_hook("PreToolUse", {"response": "no_decision", "note": "bot returned {}"})
+            sys.exit(0)
+
         decision = result.get("decision", "approve")
         reason = result.get("reason", "")
-        log_hook("PreToolUse", {"response": decision, "reason": reason})
-        respond(decision, reason)
+        updated_input = result.get("updated_input")
+
+        # Tools that require user interaction (AskUserQuestion, ExitPlanMode)
+        # ignore a bare "allow" and still prompt locally. They run without a
+        # prompt only when the allow carries updatedInput.
+        if decision in ("approve", "allow"):
+            if tool_name == "ExitPlanMode" and updated_input is None:
+                # Echoing the input back IS the approval for this tool.
+                # Drop allowedPrompts: it is deprecated and ignored, and
+                # updatedInput replaces the whole object anyway.
+                updated_input = {
+                    k: v for k, v in tool_input.items() if k != "allowedPrompts"
+                }
+            elif tool_name == "AskUserQuestion" and updated_input is None:
+                # No answer came back (timeout/bot issue). Fall through to a
+                # normal prompt rather than allowing an unanswered question.
+                log_hook("PreToolUse", {"AskUserQuestion": "no answer -> ask"})
+                respond("ask", reason or "No answer received from Discord.")
+                return
+
+        log_hook(
+            "PreToolUse",
+            {
+                "response": decision,
+                "reason": reason,
+                "updated_input": bool(updated_input),
+            },
+        )
+        respond(decision, reason, updated_input)
 
     except requests.ConnectionError:
         log_hook("PreToolUse", {"error": "bot_unreachable", "fallback": "approve"})
         respond("approve")
 
     except requests.Timeout:
-        log_hook("PreToolUse", {"error": "timeout", "fallback": "block"})
-        respond("block")
+        # Give Claude the reason - with the current schema, a deny reason is
+        # shown to Claude, so it can react instead of guessing.
+        log_hook("PreToolUse", {"error": "timeout", "fallback": "deny"})
+        respond(
+            "deny",
+            "No response from the Discord approval bot before it timed out. "
+            "The user may be away; consider a different approach or ask them.",
+        )
 
     except Exception as exc:
         log_hook("PreToolUse", {"error": str(exc), "fallback": "approve"})

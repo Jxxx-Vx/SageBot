@@ -21,6 +21,11 @@ class Config:
     HTTP_PORT = 8765
     BOT_URL = f"http://{HTTP_HOST}:{HTTP_PORT}"
 
+    # Log rotation (applies to both bot.log and hooks.log).
+    # Caps each log family at LOG_MAX_BYTES * (LOG_BACKUP_COUNT + 1).
+    LOG_MAX_BYTES = int(os.getenv("SAGE_LOG_MAX_BYTES", str(5 * 1024 * 1024)))
+    LOG_BACKUP_COUNT = int(os.getenv("SAGE_LOG_BACKUP_COUNT", "3"))
+
     # Timeouts
     DEFAULT_APPROVAL_TIMEOUT = 300  # 5 minutes
     NOTIFICATION_TIMEOUT = 5
