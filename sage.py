@@ -13,7 +13,7 @@ Slash commands:
   /thanos         - Toggle Thanos mode (approve ALL commands without prompting)
   /verbose        - Toggle Verbose mode (detailed embeds, compact by default)
   /pause          - Toggle Pause mode (approval bridge behaves as if bot is off)
-  /model          - Set Claude model (Opus/Sonnet/Haiku) for /send and Reply
+  /model          - Set Claude model (Opus/Fable/Sonnet/Haiku) for /send and Reply
   /test           - Simulate an approval request to verify the round-trip
   /clear-logs     - Clear all log files (bot.log and hook logs)
   /clear-messages - Delete all bot messages in this channel
@@ -1200,7 +1200,7 @@ class SageBridge:
                     "`/pause` - Toggle pause mode (disable all commands)\n"
                     "`/default-mode` - Set which mode the bot starts in\n"
                     "`/output-mode` - New message vs live-edit replies\n"
-                    "`/model` - Set Claude model (Opus/Sonnet/Haiku)"
+                    "`/model` - Set Claude model (Opus/Fable/Sonnet/Haiku)"
                 ),
                 inline=False
             )
@@ -1807,18 +1807,19 @@ class SageBridge:
                     return f"{n / 1_000:.1f}K"
                 return str(n)
 
-            # Pricing per million tokens (USD). Cache read ~0.1x input, cache write ~1.25x input.
+            # Pricing per million tokens (USD), standard first-party API rates.
+            # cache_write = 5-minute cache write (1.25x input); 1-hour writes cost more.
             # Keyed by model alias; raw/date-suffixed IDs are normalized via _canon() below.
             pricing = {
-                # Current generation. input/output are documented rates;
-                # cache_read is documented where noted, cache_write follows the
-                # standard 1.25x input multiplier.
+                # Current generation.
                 "claude-fable-5-2":  {"input": 8,  "output": 40, "cache_read": 0.20, "cache_write": 10.0},
                 "claude-opus-5-5":   {"input": 4,  "output": 20, "cache_read": 0.20, "cache_write": 5.0},
                 "claude-sonnet-5-5": {"input": 2,  "output": 10, "cache_read": 0.10, "cache_write": 2.5},
+                # Haiku 5.5: rates for prompts <= 100K tokens ($0.50/$2.50 above that).
+                # Cache rates assume the standard 0.1x / 1.25x multipliers.
                 "claude-haiku-5-5":  {"input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write": 0.125},
                 # Previous generation.
-                "claude-fable-5-1":  {"input": 10, "output": 50, "cache_read": 1.0,  "cache_write": 12.5},
+                "claude-fable-5-1":  {"input": 10, "output": 50, "cache_read": 0.25, "cache_write": 12.5},
                 "claude-opus-5":     {"input": 5,  "output": 25, "cache_read": 0.5,  "cache_write": 6.25},
                 "claude-sonnet-5":   {"input": 2,  "output": 10, "cache_read": 0.20, "cache_write": 2.5},
                 "claude-fable-5":    {"input": 10, "output": 50, "cache_read": 1.0,  "cache_write": 12.5},
